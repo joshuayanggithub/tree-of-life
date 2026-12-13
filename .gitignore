@@ -1,0 +1,8 @@
+node_modules
+dist
+# The browser test scripts stay; their screenshots and logs do not.
+.playwright-mcp/shots
+.playwright-mcp/*.log
+.playwright-mcp/*.txt
+.claude/scheduled_tasks.lock
+.DS_Store
