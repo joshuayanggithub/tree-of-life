@@ -1,7 +1,8 @@
 // Prototype B: an editor that is built for this tool with React and SVG.
 
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { arrowhead, bendFromPoint, boundsOf, boxesOverlap, branchShape, center, edgePath } from '../graph/geometry'
 import type { EdgePath } from '../graph/geometry'
 import type { ArrowheadSetting, Box, EdgeKind, GoalDocument, GoalEdge, GoalNode, Id, Look, Point } from '../graph/model'
@@ -10,19 +11,49 @@ import type { FocusMode, Role } from '../graph/rules'
 import { ACCENT, ART, ART_NAMES, ART_ORDER, artStage, branchTones, DANGER, EDGE_COLOR, PRESET_COLORS, resolveNodeStyle } from '../shared/style'
 import type { Art } from '../shared/style'
 import { artRoles, clumpFill, knotFill } from '../shared/arts'
-// The type faces of the Tree art options. They are part of the app: no request leaves the computer.
-import '@fontsource/old-standard-tt/400.css'
-import '@fontsource/old-standard-tt/400-italic.css'
-import '@fontsource/old-standard-tt/700.css'
-import '@fontsource/courier-prime/400.css'
-import '@fontsource/courier-prime/400-italic.css'
-import '@fontsource/courier-prime/700.css'
-import '@fontsource/courier-prime/700-italic.css'
-import '@fontsource/marcellus/400.css'
-import '@fontsource/marcellus-sc/400.css'
-import '@fontsource/jost/400.css'
-import '@fontsource/jost/500.css'
 import './custom-proto.css'
+
+// Lazy-load Tree art font faces on demand so Minimal and Classic modes avoid extra CSS and font files.
+const loadedArtFonts = new Set<Art>()
+function ensureArtFonts(art: Art) {
+  if (art === 'classic' || loadedArtFonts.has(art)) return
+  loadedArtFonts.add(art)
+  switch (art) {
+    case 'plate':
+      void import('@fontsource/old-standard-tt/400.css')
+      void import('@fontsource/old-standard-tt/400-italic.css')
+      void import('@fontsource/old-standard-tt/700.css')
+      break
+    case 'herbarium':
+      void import('@fontsource/courier-prime/400.css')
+      void import('@fontsource/courier-prime/400-italic.css')
+      void import('@fontsource/courier-prime/700.css')
+      void import('@fontsource/courier-prime/700-italic.css')
+      break
+    case 'bronze':
+      void import('@fontsource/marcellus/400.css')
+      void import('@fontsource/marcellus-sc/400.css')
+      break
+    case 'ink':
+      void import('@fontsource/jost/400.css')
+      void import('@fontsource/jost/500.css')
+      break
+  }
+}
+
+const branchToneCache = new Map<string, string>()
+function branchToneKey(parent: Role, child: Role, art: Art): string {
+  const key = `${art}:${parent}:${child}`
+  let val = branchToneCache.get(key)
+  if (!val) {
+    const [from, to] = branchTones(parent, child, art)
+    val = `${from} ${to}`
+    branchToneCache.set(key, val)
+  }
+  return val
+}
+
+const EMPTY_GROUP_BOXES: { groupId: Id; box: Box }[] = []
 import {
   addChild,
   addRoot,
@@ -37,6 +68,7 @@ import {
   group,
   makeMainBranch,
   measureNode,
+  measureNodes,
   newTree,
   panBy,
   patchEdge,
@@ -116,24 +148,218 @@ function pathOf(edge: GoalEdge, nodes: Record<Id, GoalNode>): EdgePath | null {
   return parent && child ? edgePath(edge, parent, child, getState().doc.settings.look === 'tree') : null
 }
 
+// Cached graph-level queries for Zustand selectors (avoids O(N) scans on pan/zoom/selection).
+const nodeCountCache = new WeakMap<Record<Id, GoalNode>, number>()
+function getNodeCount(nodes: Record<Id, GoalNode>): number {
+  let n = nodeCountCache.get(nodes)
+  if (n === undefined) {
+    n = Object.keys(nodes).length
+    nodeCountCache.set(nodes, n)
+  }
+  return n
+}
+
+const edgeCountCache = new WeakMap<Record<Id, GoalEdge>, number>()
+function getEdgeCount(edges: Record<Id, GoalEdge>): number {
+  let n = edgeCountCache.get(edges)
+  if (n === undefined) {
+    n = Object.keys(edges).length
+    edgeCountCache.set(edges, n)
+  }
+  return n
+}
+
+const hasCardCache = new WeakMap<Record<Id, GoalEdge>, boolean>()
+function hasAnyCard(edges: Record<Id, GoalEdge>): boolean {
+  let has = hasCardCache.get(edges)
+  if (has === undefined) {
+    has = false
+    for (const id in edges) {
+      if (edges[id].card?.text) {
+        has = true
+        break
+      }
+    }
+    hasCardCache.set(edges, has)
+  }
+  return has
+}
+
+// Single shared ResizeObserver for all nodes (batches height updates into one store write).
+const observedNodeMeta = new WeakMap<Element, { id: Id; ns: number }>()
+let sharedNodeObserver: ResizeObserver | null = null
+
+function getSharedNodeObserver(): ResizeObserver | null {
+  if (typeof ResizeObserver === 'undefined') return null
+  if (!sharedNodeObserver) {
+    sharedNodeObserver = new ResizeObserver((entries) => {
+      const updates: [Id, number][] = []
+      for (let i = 0; i < entries.length; i++) {
+        const el = entries[i].target as HTMLElement
+        const meta = observedNodeMeta.get(el)
+        if (meta) updates.push([meta.id, el.offsetHeight * meta.ns])
+      }
+      if (updates.length > 0) measureNodes(updates)
+    })
+  }
+  return sharedNodeObserver
+}
+
+function observeNode(el: HTMLElement, id: Id, ns: number) {
+  const existing = observedNodeMeta.get(el)
+  if (existing) {
+    existing.id = id
+    existing.ns = ns
+    return
+  }
+  observedNodeMeta.set(el, { id, ns })
+  getSharedNodeObserver()?.observe(el)
+}
+
+function unobserveNode(el: HTMLElement) {
+  observedNodeMeta.delete(el)
+  sharedNodeObserver?.unobserve(el)
+}
+
+// Two-phase DOM read/write batch for Minimal-mode done-control placement (eliminates layout thrashing).
+const pendingCheckLeft = new Map<HTMLDivElement, { title: HTMLDivElement | null; active: boolean }>()
+let checkLeftScheduled = false
+
+function flushCheckLeft() {
+  checkLeftScheduled = false
+  if (pendingCheckLeft.size === 0) return
+  const writes: [HTMLDivElement, string | null][] = []
+  let range: Range | null = null
+  // Phase 1: all DOM reads together.
+  for (const [el, { title, active }] of pendingCheckLeft) {
+    if (!active || !title || !el.isConnected || el.offsetWidth <= 0) {
+      writes.push([el, null])
+      continue
+    }
+    if (!range) range = document.createRange()
+    range.selectNodeContents(title)
+    const elRect = el.getBoundingClientRect()
+    const scale = elRect.width / el.offsetWidth
+    const start = scale > 0 ? (range.getBoundingClientRect().left - elRect.left) / scale : 0
+    writes.push([el, `${start >= 62 ? Math.round(start - 30) : -36}px`])
+  }
+  pendingCheckLeft.clear()
+  // Phase 2: all DOM style writes together.
+  for (let i = 0; i < writes.length; i++) {
+    const [el, val] = writes[i]
+    if (val === null) el.style.removeProperty('--check-left')
+    else el.style.setProperty('--check-left', val)
+  }
+}
+
+function queueCheckLeft(el: HTMLDivElement, title: HTMLDivElement | null, active: boolean) {
+  pendingCheckLeft.set(el, { title, active })
+  if (!checkLeftScheduled) {
+    checkLeftScheduled = true
+    queueMicrotask(flushCheckLeft)
+  }
+}
+
+// Incremental topology/z-order/edge-path helpers so node drags do not recompute the whole graph.
+interface TopologyCache {
+  nodes: Record<Id, GoalNode>
+  edges: Record<Id, GoalEdge>
+  nodeCount: number
+  edgeCount: number
+  roles: Record<Id, Role>
+  levels: Record<Id, number>
+  tree: { main: Set<Id>; loads: Record<Id, number> }
+}
+
+function sameTopology(prev: TopologyCache, doc: GoalDocument): boolean {
+  if (prev.nodes === doc.nodes && prev.edges === doc.edges) return true
+  const nodeCount = getNodeCount(doc.nodes)
+  if (nodeCount !== prev.nodeCount) return false
+  if (prev.nodes !== doc.nodes) {
+    for (const id in doc.nodes) if (!(id in prev.nodes)) return false
+  }
+  if (prev.edges === doc.edges) return true
+  const edgeCount = getEdgeCount(doc.edges)
+  if (edgeCount !== prev.edgeCount) return false
+  for (const id in doc.edges) {
+    const e = doc.edges[id]
+    const old = prev.edges[id]
+    if (!old || old.parent !== e.parent || old.child !== e.child || old.main !== e.main) return false
+  }
+  return true
+}
+
+interface RankCache {
+  nodes: Record<Id, GoalNode>
+  edges: Record<Id, GoalEdge>
+  nodeCount: number
+  edgeCount: number
+  rank: Record<Id, number>
+}
+
+function sameZOrder(prev: RankCache, doc: GoalDocument): boolean {
+  if (prev.nodes === doc.nodes && prev.edges === doc.edges) return true
+  if (getNodeCount(doc.nodes) !== prev.nodeCount || getEdgeCount(doc.edges) !== prev.edgeCount) return false
+  if (prev.nodes !== doc.nodes) {
+    for (const id in doc.nodes) {
+      const old = prev.nodes[id]
+      if (!old || old.z !== doc.nodes[id].z) return false
+    }
+  }
+  if (prev.edges !== doc.edges) {
+    for (const id in doc.edges) {
+      const old = prev.edges[id]
+      if (!old || old.z !== doc.edges[id].z) return false
+    }
+  }
+  return true
+}
+
+interface CachedEdgePath {
+  px: number
+  py: number
+  pw: number
+  ph: number
+  pr: number | undefined
+  cx: number
+  cy: number
+  cw: number
+  ch: number
+  cr: number | undefined
+  kind: EdgeKind
+  bend: GoalEdge['bend']
+  parentPin: GoalEdge['parentPin']
+  childPin: GoalEdge['childPin']
+  organic: boolean
+  path: EdgePath
+}
+
 // ---------------------------------------------------------------------------
 // Canvas
 // ---------------------------------------------------------------------------
 
 function Canvas() {
   const ref = useRef<HTMLDivElement>(null)
+  const worldRef = useRef<HTMLDivElement>(null)
+  const rectRef = useRef({ left: 0, top: 0 })
   const doc = useStore((s) => s.doc)
-  const view = useStore((s) => s.view)
+  const far = useStore((s) => s.view.k < 0.5)
   const selection = useStore((s) => s.selection)
   const editing = useStore((s) => s.editing)
   const refusal = useStore((s) => s.refusal)
   const enteredGroup = useStore((s) => s.enteredGroup)
   const art = useStore((s) => s.art)
   const stage = useMemo(() => artStage(art), [art])
+  const look: Look = doc.settings.look ?? 'plain'
+  useEffect(() => {
+    if (look === 'tree') ensureArtFonts(art)
+  }, [look, art])
 
   const gesture = useRef<Gesture>({ type: 'none' })
   const linkRef = useRef<LinkPreview | null>(null)
   const spaceDown = useRef(false)
+  const moveFrame = useRef(0)
+  const pendingMove = useRef<{ clientX: number; clientY: number; shiftKey: boolean } | null>(null)
   // The time of the last right-click press, to tell a mouse menu from a keyboard menu.
   const menuPress = useRef(-Infinity)
   const [marquee, setMarquee] = useState<Box | null>(null)
@@ -147,48 +373,152 @@ function Canvas() {
   }
 
   const selected = useMemo(() => new Set(selection), [selection])
-  const look: Look = doc.settings.look ?? 'plain'
   const up = doc.settings.direction === 'up'
   const reasons = doc.settings.showReasons !== false
-  const roles = useMemo(() => rolesOf(doc), [doc.nodes, doc.edges])
-  const levels = useMemo(() => levelsOf(doc), [doc.nodes, doc.edges])
-  // The Tree style: which edges are wood, and how many leaves each node carries.
-  const tree = useMemo(() => {
+
+  const topologyRef = useRef<TopologyCache | null>(null)
+  const topology = useMemo(() => {
+    const prev = topologyRef.current
+    if (prev && sameTopology(prev, doc)) {
+      prev.nodes = doc.nodes
+      prev.edges = doc.edges
+      return prev
+    }
     const main = mainEdges(doc)
-    return { main, loads: leafLoads(doc, main) }
+    const next: TopologyCache = {
+      nodes: doc.nodes,
+      edges: doc.edges,
+      nodeCount: getNodeCount(doc.nodes),
+      edgeCount: getEdgeCount(doc.edges),
+      roles: rolesOf(doc),
+      levels: levelsOf(doc),
+      tree: { main, loads: leafLoads(doc, main) },
+    }
+    topologyRef.current = next
+    return next
   }, [doc.nodes, doc.edges])
+  const { roles, levels, tree } = topology
+
   const nodes = useMemo(() => Object.values(doc.nodes), [doc.nodes])
   const edges = useMemo(() => Object.values(doc.edges), [doc.edges])
+
+  const rankRef = useRef<RankCache | null>(null)
   const rank = useMemo(() => {
+    const prev = rankRef.current
+    if (prev && sameZOrder(prev, doc)) {
+      prev.nodes = doc.nodes
+      prev.edges = doc.edges
+      return prev.rank
+    }
     const out: Record<Id, number> = {}
     ;[...nodes, ...edges].sort((a, b) => a.z - b.z).forEach((item, i) => (out[item.id] = i + 1))
+    rankRef.current = {
+      nodes: doc.nodes,
+      edges: doc.edges,
+      nodeCount: nodes.length,
+      edgeCount: edges.length,
+      rank: out,
+    }
     return out
-  }, [nodes, edges])
+  }, [nodes, edges, doc.nodes, doc.edges])
+
+  const pathCacheRef = useRef(new Map<Id, CachedEdgePath>())
   const paths = useMemo(() => {
+    const organic = look === 'tree'
+    const cache = pathCacheRef.current
     const out: Record<Id, EdgePath> = {}
-    for (const e of edges) {
-      const p = pathOf(e, doc.nodes)
-      if (p) out[e.id] = p
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i]
+      const p = doc.nodes[e.parent]
+      const c = doc.nodes[e.child]
+      if (!p || !c) continue
+      const hit = cache.get(e.id)
+      if (
+        hit &&
+        hit.organic === organic &&
+        hit.kind === e.kind &&
+        hit.bend === e.bend &&
+        hit.parentPin === e.parentPin &&
+        hit.childPin === e.childPin &&
+        hit.px === p.x &&
+        hit.py === p.y &&
+        hit.pw === p.w &&
+        hit.ph === p.h &&
+        hit.pr === p.rotation &&
+        hit.cx === c.x &&
+        hit.cy === c.y &&
+        hit.cw === c.w &&
+        hit.ch === c.h &&
+        hit.cr === c.rotation
+      ) {
+        out[e.id] = hit.path
+      } else {
+        const computed = edgePath(e, p, c, organic)
+        cache.set(e.id, {
+          px: p.x,
+          py: p.y,
+          pw: p.w,
+          ph: p.h,
+          pr: p.rotation,
+          cx: c.x,
+          cy: c.y,
+          cw: c.w,
+          ch: c.h,
+          cr: c.rotation,
+          kind: e.kind,
+          bend: e.bend,
+          parentPin: e.parentPin,
+          childPin: e.childPin,
+          organic,
+          path: computed,
+        })
+        out[e.id] = computed
+      }
+    }
+    if (cache.size > edges.length * 2 + 16) {
+      for (const id of cache.keys()) if (!(id in out)) cache.delete(id)
     }
     return out
   }, [edges, doc.nodes, look])
+  const pathsRef = useRef(paths)
+  pathsRef.current = paths
 
-  // The wood of the Tree mode, as lines of points. The single leaves of some art options grow on it.
-  const twigs = useMemo(() => {
-    if (look !== 'tree') return []
-    return edges
-      .filter((e) => paths[e.id] && tree.main.has(e.id))
-      .map((e) => ({ id: e.id, toLeaf: roles[e.child] === 'leaf', points: Array.from({ length: 13 }, (_, i) => paths[e.id].pointAt(i / 12)) }))
-  }, [edges, paths, look, tree.main, roles])
+  // Apply pan/zoom directly to the world transform without re-rendering React on every frame.
+  useLayoutEffect(() => {
+    const world = worldRef.current
+    if (!world) return
+    let lastK = NaN
+    const apply = (v: View) => {
+      world.style.transform = `translate3d(${v.x}px, ${v.y}px, 0) scale(${v.k})`
+      if (v.k !== lastK) {
+        lastK = v.k
+        world.style.setProperty('--hs', String(Math.min(2.2, Math.max(0.25, 1 / v.k))))
+      }
+    }
+    apply(getState().view)
+    return useStore.subscribe((state, prev) => {
+      if (state.view !== prev.view) apply(state.view)
+    })
+  }, [])
 
   // The size of the window, and the first view.
   useLayoutEffect(() => {
     const el = ref.current as HTMLDivElement
-    setViewportSize(el.clientWidth, el.clientHeight)
+    const updateSize = () => {
+      const r = el.getBoundingClientRect()
+      rectRef.current = { left: r.left, top: r.top }
+      setViewportSize(el.clientWidth, el.clientHeight)
+    }
+    updateSize()
     fitView()
-    const observer = new ResizeObserver(() => setViewportSize(el.clientWidth, el.clientHeight))
+    const observer = new ResizeObserver(updateSize)
     observer.observe(el)
-    return () => observer.disconnect()
+    window.addEventListener('resize', updateSize)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', updateSize)
+      cancelAnimationFrame(moveFrame.current)
+    }
   }, [])
 
   // Two-finger scroll moves the view. Pinch or Cmd+scroll changes the zoom.
@@ -196,7 +526,7 @@ function Canvas() {
     const el = ref.current as HTMLDivElement
     const onWheel = (e: WheelEvent) => {
       e.preventDefault()
-      const rect = el.getBoundingClientRect()
+      const rect = rectRef.current
       if (e.ctrlKey || e.metaKey) zoomAt({ x: e.clientX - rect.left, y: e.clientY - rect.top }, Math.exp(-e.deltaY * 0.01))
       else panBy(-e.deltaX, -e.deltaY)
     }
@@ -321,7 +651,7 @@ function Canvas() {
   }, [])
 
   const pointOf = (e: { clientX: number; clientY: number }) => {
-    const rect = (ref.current as HTMLDivElement).getBoundingClientRect()
+    const rect = rectRef.current
     const v = getState().view
     const screen = { x: e.clientX - rect.left, y: e.clientY - rect.top }
     return { screen, world: { x: (screen.x - v.x) / v.k, y: (screen.y - v.y) / v.k } }
@@ -340,6 +670,9 @@ function Canvas() {
     }
     const target = e.target as HTMLElement
     if (target.closest('textarea')) return
+    const el = ref.current as HTMLDivElement
+    const r = el.getBoundingClientRect()
+    rectRef.current = { left: r.left, top: r.top }
     const { kind, id, side } = hitOf(target)
     const p = pointOf(e)
     // Work on the canvas takes the keyboard away from a control in a bar.
@@ -347,7 +680,6 @@ function Canvas() {
     if (focused instanceof HTMLButtonElement && !target.closest('button')) focused.blur()
     if (getState().editing) stopEditing()
     const s = getState()
-    const el = ref.current as HTMLDivElement
     el.setPointerCapture(e.pointerId)
 
     if (e.button === 1 || spaceDown.current) {
@@ -456,7 +788,7 @@ function Canvas() {
     }
   }
 
-  const onPointerMove = (e: ReactPointerEvent) => {
+  const applyPointerMove = (e: { clientX: number; clientY: number; shiftKey: boolean }) => {
     const g = gesture.current
     if (g.type === 'none') return
     const p = pointOf(e)
@@ -476,7 +808,8 @@ function Canvas() {
         }
         preview((d) => {
           const next = { ...d.nodes }
-          for (const [id, base] of Object.entries(g.base)) {
+          for (const id in g.base) {
+            const base = g.base[id]
             if (next[id]) next[id] = { ...next[id], x: Math.round(base.x + dx), y: Math.round(base.y + dy) }
           }
           return { ...d, nodes: next }
@@ -494,10 +827,14 @@ function Canvas() {
         setMode('select')
         setMarquee(box)
         const world = { x: (box.x - s.view.x) / s.view.k, y: (box.y - s.view.y) / s.view.k, w: box.w / s.view.k, h: box.h / s.view.k }
-        const hits: Id[] = Object.values(s.doc.nodes).filter((n) => boxesOverlap(n, world)).map((n) => n.id)
-        for (const edge of Object.values(s.doc.edges)) {
-          const path = pathOf(edge, s.doc.nodes)
-          if (path && boxesOverlap({ x: path.mid.x, y: path.mid.y, w: 0, h: 0 }, world)) hits.push(edge.id)
+        const hits: Id[] = []
+        for (const id in s.doc.nodes) {
+          if (boxesOverlap(s.doc.nodes[id], world)) hits.push(id)
+        }
+        const curPaths = pathsRef.current
+        for (const id in s.doc.edges) {
+          const path = curPaths[id] ?? pathOf(s.doc.edges[id], s.doc.nodes)
+          if (path && boxesOverlap({ x: path.mid.x, y: path.mid.y, w: 0, h: 0 }, world)) hits.push(id)
         }
         select([...new Set([...g.keep, ...withGroups(s.doc, hits, null)])])
         return
@@ -512,7 +849,7 @@ function Canvas() {
       }
       case 'card': {
         const edge = s.doc.edges[g.edge]
-        const path = pathOf(edge, s.doc.nodes)
+        const path = pathsRef.current[g.edge] ?? pathOf(edge, s.doc.nodes)
         if (!edge.card || !path) return
         const card = { ...edge.card, dx: Math.round(p.world.x - g.grab.x - path.anchor.x), dy: Math.round(p.world.y - g.grab.y - path.anchor.y) }
         preview((d) => patchEdge(d, g.edge, { card }))
@@ -583,7 +920,34 @@ function Canvas() {
     }
   }
 
+  const onPointerMove = (e: ReactPointerEvent) => {
+    const g = gesture.current
+    if (g.type === 'none') return
+    if (g.type === 'pan') {
+      applyPointerMove(e)
+      return
+    }
+    pendingMove.current = { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey }
+    if (!moveFrame.current) {
+      moveFrame.current = requestAnimationFrame(() => {
+        moveFrame.current = 0
+        const next = pendingMove.current
+        pendingMove.current = null
+        if (next) applyPointerMove(next)
+      })
+    }
+  }
+
   const onPointerUp = (e: ReactPointerEvent) => {
+    if (moveFrame.current) {
+      cancelAnimationFrame(moveFrame.current)
+      moveFrame.current = 0
+    }
+    if (pendingMove.current) {
+      const last = pendingMove.current
+      pendingMove.current = null
+      applyPointerMove(last)
+    }
     const g = gesture.current
     gesture.current = { type: 'none' }
     const el = ref.current as HTMLDivElement
@@ -672,24 +1036,17 @@ function Canvas() {
   const focusFrom = useMemo(() => {
     if (selection.length !== 1) return null
     const id = selection[0]
-    if (doc.nodes[id]) return { up: id, down: id }
-    const edge = doc.edges[id]
+    if (topology.nodes[id]) return { up: id, down: id }
+    const edge = topology.edges[id]
     return edge ? { up: edge.parent, down: edge.child, edge: id } : null
-  }, [selection, doc.nodes, doc.edges])
+  }, [selection, topology])
   const focus = useMemo(() => {
     if (!focusPrefs.on || !focusFrom || mode === 'connect') return null
-    const found = focusOf(doc, focusFrom, focusPrefs.mode, focusPrefs.levels[focusPrefs.mode])
+    const found = focusOf({ nodes: topology.nodes, edges: topology.edges }, focusFrom, focusPrefs.mode, focusPrefs.levels[focusPrefs.mode])
     // When all items are related, nothing is dimmed.
-    if (found.nodes.size === nodes.length && found.edges.size === edges.length) return null
+    if (found.nodes.size === topology.nodeCount && found.edges.size === topology.edgeCount) return null
     return found
-  }, [focusPrefs, focusFrom, doc, mode, nodes.length, edges.length])
-  // The leaves belong to a node or to a branch. One style rule dims them, so that the
-  // leaves are not made again for each click.
-  const foliageDim = useMemo(() => {
-    if (!focus || look !== 'tree') return ''
-    const clear = [...focus.nodes, ...focus.edges].map((id) => `[data-of="${CSS.escape(id)}"]`).join(',')
-    return `.cp-focusing .cp-foliage [data-of]{opacity:var(--dim)}` + (clear ? `.cp-focusing .cp-foliage :is(${clear}){opacity:1}` : '')
-  }, [focus, look])
+  }, [focusPrefs, focusFrom, topology, mode])
   const singleEdge = selection.length === 1 && doc.edges[selection[0]] ? doc.edges[selection[0]] : null
   const handlePath = singleEdge ? paths[singleEdge.id] : null
   const handlePoint = singleEdge && handlePath ? (reasons ? bendHandlePoint(singleEdge, handlePath) : handlePath.mid) : null
@@ -702,6 +1059,7 @@ function Canvas() {
       if (groupId) ids.add(groupId)
     }
     if (enteredGroup) ids.add(enteredGroup)
+    if (ids.size === 0) return EMPTY_GROUP_BOXES
     return [...ids]
       .map((groupId) => ({ groupId, box: boundsOf(nodes.filter((n) => n.groupId === groupId)) }))
       .filter((g): g is { groupId: Id; box: Box } => g.box !== null)
@@ -711,7 +1069,7 @@ function Canvas() {
 
   return (
     <main
-      className={`cp-stage cp-look-${look} cp-art-${look === 'tree' ? art : 'none'} cp-dir-${up ? 'up' : 'down'}${view.k < 0.5 ? ' cp-far' : ''}${focus ? ' cp-focusing' : ''}`}
+      className={`cp-stage cp-look-${look} cp-art-${look === 'tree' ? art : 'none'} cp-dir-${up ? 'up' : 'down'}${far ? ' cp-far' : ''}${focus ? ' cp-focusing' : ''}`}
       aria-label="Canvas"
       style={look === 'tree' ? (stage.vars as CSSProperties) : undefined}
       {...(look === 'tree' ? stage.data : {})}
@@ -728,12 +1086,12 @@ function Canvas() {
         onContextMenu={onContextMenu}
       >
         <div
+          ref={worldRef}
           className="cp-world"
-          // --hs keeps the handles of a node at about one size on the screen, at each zoom level.
-          style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`, '--hs': Math.min(2.2, Math.max(0.25, 1 / view.k)) } as CSSProperties}
         >
-          {foliageDim && <style>{foliageDim}</style>}
-          {look === 'tree' && <Foliage nodes={nodes} roles={roles} up={up} art={art} twigs={twigs} />}
+          {look === 'tree' && (
+            <Foliage nodes={nodes} edges={edges} paths={paths} main={tree.main} roles={roles} up={up} art={art} focus={focus} />
+          )}
           {edges.map((edge) =>
             paths[edge.id] ? (
               <EdgeView
@@ -748,7 +1106,7 @@ function Canvas() {
                 art={art}
                 reasons={reasons}
                 load={tree.main.has(edge.id) ? tree.loads[edge.child] : 0}
-                tones={branchTones(roles[edge.parent], roles[edge.child], art).join(' ')}
+                tones={branchToneKey(roles[edge.parent], roles[edge.child], art)}
                 tip={roles[edge.child] === 'leaf'}
                 dim={focus ? !focus.edges.has(edge.id) : false}
               />
@@ -792,45 +1150,69 @@ function Canvas() {
               style={{ left: box.x - 10, top: box.y - 10, width: box.w + 20, height: box.h + 20 }}
             />
           ))}
-          <svg className="cp-overlay">
-            {refusal && doc.nodes[refusal.from] && doc.nodes[refusal.to] && (
-              <line
-                {...lineProps(center(doc.nodes[refusal.from]), center(doc.nodes[refusal.to]))}
-                stroke={DANGER}
-                strokeWidth={3 / view.k}
-                strokeDasharray={`${9 / view.k} ${7 / view.k}`}
-                strokeLinecap="round"
-              />
-            )}
-            {link && linkFrom && (
-              <line
-                {...lineProps({ x: linkFrom.x + linkFrom.w / 2, y: up ? linkFrom.y : linkFrom.y + linkFrom.h }, link.to)}
-                stroke={link.bad ? DANGER : ACCENT}
-                strokeWidth={2 / view.k}
-                strokeDasharray={`${6 / view.k} ${5 / view.k}`}
-                strokeLinecap="round"
-              />
-            )}
-          </svg>
-          {singleEdge && handlePoint && !editing && (
-            <div
-              className={`cp-bend ${singleEdge.bend ? 'cp-bend-set' : ''}`}
-              data-kind="bend"
-              data-id={singleEdge.id}
-              title="Drag to bend the edge"
-              style={{ left: handlePoint.x, top: handlePoint.y, transform: `translate(-50%, -50%) scale(${1 / view.k})` }}
-            />
-          )}
+          {(refusal || link) && <CanvasOverlay refusal={refusal} link={link} linkFrom={linkFrom} doc={doc} up={up} />}
+          {singleEdge && handlePoint && !editing && <BendHandle edge={singleEdge} point={handlePoint} />}
         </div>
         {marquee && <div className="cp-marquee" style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }} />}
       </div>
       {menu && <ContextMenu at={menu} roles={roles} close={() => setMenu(null)} />}
       <Announce roles={roles} />
       {nodes.length === 0 && <EmptyState />}
-      {!editing && <SelectionToolbar roles={roles} />}
+      {!editing && <SelectionToolbar roles={roles} main={tree.main} />}
       <StatusBar mode={editing ? 'edit text' : mode} focused={focus?.nodes ?? null} />
       {look === 'tree' && <ArtPicker />}
     </main>
+  )
+}
+
+function CanvasOverlay({
+  refusal,
+  link,
+  linkFrom,
+  doc,
+  up,
+}: {
+  refusal: { from: Id; to: Id } | null
+  link: LinkPreview | null
+  linkFrom: GoalNode | null
+  doc: GoalDocument
+  up: boolean
+}) {
+  const k = useStore((s) => s.view.k)
+  return (
+    <svg className="cp-overlay">
+      {refusal && doc.nodes[refusal.from] && doc.nodes[refusal.to] && (
+        <line
+          {...lineProps(center(doc.nodes[refusal.from]), center(doc.nodes[refusal.to]))}
+          stroke={DANGER}
+          strokeWidth={3 / k}
+          strokeDasharray={`${9 / k} ${7 / k}`}
+          strokeLinecap="round"
+        />
+      )}
+      {link && linkFrom && (
+        <line
+          {...lineProps({ x: linkFrom.x + linkFrom.w / 2, y: up ? linkFrom.y : linkFrom.y + linkFrom.h }, link.to)}
+          stroke={link.bad ? DANGER : ACCENT}
+          strokeWidth={2 / k}
+          strokeDasharray={`${6 / k} ${5 / k}`}
+          strokeLinecap="round"
+        />
+      )}
+    </svg>
+  )
+}
+
+function BendHandle({ edge, point }: { edge: GoalEdge; point: Point }) {
+  const k = useStore((s) => s.view.k)
+  return (
+    <div
+      className={`cp-bend ${edge.bend ? 'cp-bend-set' : ''}`}
+      data-kind="bend"
+      data-id={edge.id}
+      title="Drag to bend the edge"
+      style={{ transform: `translate3d(${point.x}px, ${point.y}px, 0) translate(-50%, -50%) scale(${1 / k})` }}
+    />
   )
 }
 
@@ -895,13 +1277,19 @@ interface NodeViewProps {
   level: number
 }
 
+const knotShapeCache = new Map<Id, string>()
+
 /** A knot is not a perfect oval: each one has its own small irregular shape. */
 function knotShape(id: Id): string {
+  const cached = knotShapeCache.get(id)
+  if (cached) return cached
   const next = steady(id)
   const r = () => Math.round(44 + next() * 12)
   const h = [r(), r(), r(), r()]
   const v = [r(), r(), r(), r()]
-  return `${h[0]}% ${100 - h[0]}% ${h[2]}% ${100 - h[2]}% / ${v[0]}% ${v[1]}% ${100 - v[1]}% ${100 - v[0]}%`
+  const out = `${h[0]}% ${100 - h[0]}% ${h[2]}% ${100 - h[2]}% / ${v[0]}% ${v[1]}% ${100 - v[1]}% ${100 - v[0]}%`
+  knotShapeCache.set(id, out)
+  return out
 }
 
 /** The width of the wood that carries a number of leaves. More leaves: thicker wood. */
@@ -912,6 +1300,7 @@ function woodWidth(load: number): number {
 const NodeView = memo(function NodeView({ node, art, role, selected, solo, editing, danger, target, zIndex, look, up, load, dim, level }: NodeViewProps) {
   const ref = useRef<HTMLDivElement>(null)
   const text = useRef<HTMLDivElement>(null)
+  const titleRef = useRef<HTMLDivElement>(null)
   const style = resolveNodeStyle(role, node.style, look, node.done, art)
   // The box turns with its text, about its centre. The edges attach to the turned border.
   const angle = node.rotation ?? 0
@@ -920,33 +1309,29 @@ const NodeView = memo(function NodeView({ node, art, role, selected, solo, editi
   const ns = node.scale ?? 1
 
   // The height of the node follows its text. A turn does not change it: offsetHeight is the
-  // height before the turn and before the scale.
+  // height before the turn and before the scale. Uses one shared ResizeObserver for all nodes.
   useLayoutEffect(() => {
     const el = ref.current as HTMLDivElement
-    const observer = new ResizeObserver(() => measureNode(node.id, el.offsetHeight * ns))
-    observer.observe(el)
-    return () => observer.disconnect()
+    observeNode(el, node.id, ns)
+    return () => unobserveNode(el)
+  }, [node.id])
+
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (el) observeNode(el, node.id, ns)
   }, [node.id, ns])
 
   // A layout or an undo can give the node a size that is not the size of its text.
-  // Thus each render compares the two. Without this, the edges attach to a box that does not show.
+  // Compare only when text, width, scale, role, look, angle, art, or edit state changes.
   useLayoutEffect(() => {
     const el = ref.current as HTMLDivElement
     measureNode(node.id, el.offsetHeight * ns)
     // In Minimal mode the text is narrower than the box. The done control goes next to the
     // text, but not on the width handle at the left side of the box. (A turned box: the
     // screen position of the text does not give this distance, so the control stays outside.)
-    const title = el.querySelector('.cp-title')
-    if (role === 'leaf' && look === 'plain' && !angle && title instanceof HTMLDivElement && el.offsetWidth > 0) {
-      const range = document.createRange()
-      range.selectNodeContents(title)
-      const scale = el.getBoundingClientRect().width / el.offsetWidth
-      const start = (range.getBoundingClientRect().left - el.getBoundingClientRect().left) / scale
-      el.style.setProperty('--check-left', `${start >= 62 ? Math.round(start - 30) : -36}px`)
-    } else {
-      el.style.removeProperty('--check-left')
-    }
-  })
+    const active = role === 'leaf' && look === 'plain' && !angle && !editing
+    queueCheckLeft(el, active ? titleRef.current : null, active)
+  }, [node.id, node.title, node.notes, node.done, node.w, node.h, ns, role, look, angle, art, editing])
 
   const classes = ['cp-node', `cp-role-${role}`]
   if (selected) classes.push('cp-selected')
@@ -960,6 +1345,13 @@ const NodeView = memo(function NodeView({ node, art, role, selected, solo, editi
 
   const trunk = look === 'tree' && role === 'root'
   const trunkWidth = woodWidth(load) * 1.3 * ART[art].thickness
+  const baseW = node.w / ns
+  const left = node.x + node.w / 2 - baseW / 2
+  const top = node.y + node.h / 2 - node.h / ns / 2
+  const nodeTransform =
+    angle || ns !== 1
+      ? `translate3d(${left}px, ${top}px, 0) rotate(${angle}deg) scale(${ns})`
+      : `translate3d(${left}px, ${top}px, 0)`
   return (
     <>
       {/*
@@ -970,8 +1362,7 @@ const NodeView = memo(function NodeView({ node, art, role, selected, solo, editi
         <div
           className={`cp-trunk-at${dim && !danger ? ' cp-dim' : ''}`}
           style={{
-            left: node.x + node.w / 2,
-            top: node.y + node.h / 2,
+            transform: `translate3d(${node.x + node.w / 2}px, ${node.y + node.h / 2}px, 0)`,
             zIndex,
             '--ns': ns,
             '--trunk-d': `${trunkReach(node.w, node.h, angle, (trunkWidth / 2) * ns)}px`,
@@ -989,10 +1380,8 @@ const NodeView = memo(function NodeView({ node, art, role, selected, solo, editi
       data-level={level}
       style={{
         // The base box has the same centre as the drawn box.
-        left: node.x + node.w / 2 - node.w / ns / 2,
-        top: node.y + node.h / 2 - node.h / ns / 2,
-        width: node.w / ns,
-        transform: angle || ns !== 1 ? `rotate(${angle}deg) scale(${ns})` : undefined,
+        width: baseW,
+        transform: nodeTransform,
         '--ns': ns,
         zIndex,
         // In Minimal mode the style sheet gives the box the colour of the canvas.
@@ -1001,7 +1390,7 @@ const NodeView = memo(function NodeView({ node, art, role, selected, solo, editi
         backgroundColor: look === 'plain' ? undefined : look === 'tree' && role === 'leaf' ? 'transparent' : look === 'tree' && !node.style.fill ? knotFill(art, level) : style.fill,
         '--knot': look === 'tree' ? knotShape(node.id) : undefined,
         // The base width: the text space inside an oval is a part of it.
-        '--nw': `${node.w / ns}px`,
+        '--nw': `${baseW}px`,
         borderColor: style.stroke,
         color: style.text,
       } as CSSProperties}
@@ -1014,7 +1403,7 @@ const NodeView = memo(function NodeView({ node, art, role, selected, solo, editi
           <NodeEditor node={node} />
         ) : (
           <>
-            <div className="cp-title">
+            <div ref={titleRef} className="cp-title">
               {node.done && <DoneMark id={node.id} />}
               {node.title || <span className="cp-empty">Untitled</span>}
             </div>
@@ -1126,47 +1515,40 @@ function DoneMark({ id }: { id: Id }) {
  * The trunk of a tree, on the side of a root node that is away from its branches. It gets
  * wide at the ground and divides into roots. It belongs to its node, thus it moves with the node.
  */
-function Trunk({ width, color, ground, art }: { width: number; color: string; ground: boolean; art: Art }) {
-  const id = useId()
+const Trunk = memo(function Trunk({ width, color, ground, art }: { width: number; color: string; ground: boolean; art: Art }) {
   const a = width / 2
   const b = a * 1.9
   const H = 150
   // The top end is under the root (see trunkReach). A little more length closes the joint.
   const top = -2
-  const d = [
-    `M ${-a} ${top}`,
-    `C ${-a} ${H * 0.55}, ${-a * 1.08} ${H * 0.82}, ${-b} ${H}`,
-    `C ${-b - 22} ${H + 3}, ${-b - 46} ${H + 4}, ${-b - 78} ${H + 13}`,
-    `C ${-b - 44} ${H + 13}, ${-b - 14} ${H + 15}, ${-b * 0.5} ${H + 9}`,
-    `C ${-b * 0.2} ${H + 14}, ${b * 0.2} ${H + 14}, ${b * 0.5} ${H + 9}`,
-    `C ${b + 14} ${H + 15}, ${b + 44} ${H + 13}, ${b + 78} ${H + 13}`,
-    `C ${b + 46} ${H + 4}, ${b + 22} ${H + 3}, ${b} ${H}`,
-    `C ${a * 1.08} ${H * 0.82}, ${a} ${H * 0.55}, ${a} ${top}`,
-    'Z',
-  ].join(' ')
+  const d = useMemo(
+    () =>
+      [
+        `M ${-a} ${top}`,
+        `C ${-a} ${H * 0.55}, ${-a * 1.08} ${H * 0.82}, ${-b} ${H}`,
+        `C ${-b - 22} ${H + 3}, ${-b - 46} ${H + 4}, ${-b - 78} ${H + 13}`,
+        `C ${-b - 44} ${H + 13}, ${-b - 14} ${H + 15}, ${-b * 0.5} ${H + 9}`,
+        `C ${-b * 0.2} ${H + 14}, ${b * 0.2} ${H + 14}, ${b * 0.5} ${H + 9}`,
+        `C ${b + 14} ${H + 15}, ${b + 44} ${H + 13}, ${b + 78} ${H + 13}`,
+        `C ${b + 46} ${H + 4}, ${b + 22} ${H + 3}, ${b} ${H}`,
+        `C ${a * 1.08} ${H * 0.82}, ${a} ${H * 0.55}, ${a} ${top}`,
+        'Z',
+      ].join(' '),
+    [a, b],
+  )
+  const spec = ART[art]
   return (
     <svg className="cp-trunk" viewBox="-170 0 340 190" aria-hidden="true">
-      <defs>
-        <radialGradient id={`${id}-ground`}>
-          <stop offset="0" stopColor="#5a4532" stopOpacity="0.34" />
-          <stop offset="1" stopColor="#5a4532" stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id={`${id}-round`} x1="0" y1="0" x2="1" y2="0">
-          <stop offset="0" stopColor="#fff" stopOpacity="0.17" />
-          <stop offset="0.5" stopColor="#fff" stopOpacity="0" />
-          <stop offset="1" stopColor="#000" stopOpacity="0.2" />
-        </linearGradient>
-      </defs>
       {/* Roots at the top: the trunk goes up from the root. */}
       <g transform={ground ? undefined : 'translate(0 190) scale(1 -1)'}>
-        {ground && ART[art].shadow && <ellipse cx="0" cy={H + 12} rx="168" ry="19" fill={`url(#${id}-ground)`} />}
-        <path d={d} fill={ART[art].woodFill === 'metal' ? 'url(#cp-metal)' : color} />
-        {ART[art].woodFill === 'hatch' && <path d={d} fill="url(#cp-hatch)" />}
-        {ART[art].woodFill === 'round' && <path d={d} fill={`url(#${id}-round)`} />}
+        {ground && spec.shadow && <ellipse cx="0" cy={H + 12} rx="168" ry="19" fill="url(#cp-trunk-ground)" />}
+        <path d={d} fill={spec.woodFill === 'metal' ? 'url(#cp-metal)' : color} />
+        {spec.woodFill === 'hatch' && <path d={d} fill="url(#cp-hatch)" />}
+        {spec.woodFill === 'round' && <path d={d} fill="url(#cp-trunk-round)" />}
       </g>
     </svg>
   )
-}
+})
 
 
 /** Numbers from 0 to 1 that are always the same for one seed. */
@@ -1181,111 +1563,348 @@ function steady(seed: string): () => number {
   }
 }
 
+const f1 = (v: number): string => (Math.round(v * 10) / 10).toString()
+
+/** Appends one rotated leaf subpath (and optional midrib vein) into compound SVG path buffers. */
+function appendLeaf(
+  toneParts: string[][],
+  veinParts: string[] | null,
+  toneIndex: number,
+  lx: number,
+  ly: number,
+  len: number,
+  widthRatio: number,
+  angleDeg: number,
+) {
+  const rad = (angleDeg * Math.PI) / 180
+  const cos = Math.cos(rad)
+  const sin = Math.sin(rad)
+  const w = len * widthRatio
+  const l3 = len * 0.3
+  const l75 = len * 0.75
+  const w8 = w * 0.8
+  const x0 = f1(lx)
+  const y0 = f1(ly)
+  const c1x = f1(lx + l3 * cos + w * sin)
+  const c1y = f1(ly + l3 * sin - w * cos)
+  const c2x = f1(lx + l75 * cos + w8 * sin)
+  const c2y = f1(ly + l75 * sin - w8 * cos)
+  const x1 = f1(lx + len * cos)
+  const y1 = f1(ly + len * sin)
+  const c3x = f1(lx + l75 * cos - w8 * sin)
+  const c3y = f1(ly + l75 * sin + w8 * cos)
+  const c4x = f1(lx + l3 * cos - w * sin)
+  const c4y = f1(ly + l3 * sin + w * cos)
+  toneParts[toneIndex].push(`M${x0} ${y0}C${c1x} ${c1y} ${c2x} ${c2y} ${x1} ${y1}C${c3x} ${c3y} ${c4x} ${c4y} ${x0} ${y0}Z`)
+  if (veinParts) {
+    const vlen = len * 0.82
+    veinParts.push(`M${f1(lx + cos)} ${f1(ly + sin)}L${f1(lx + vlen * cos)} ${f1(ly + vlen * sin)}`)
+  }
+}
+
+const NodeMasses = memo(function NodeMasses({
+  id,
+  cx,
+  cy,
+  w,
+  h,
+  leaf,
+  up,
+  art,
+  dim,
+}: {
+  id: Id
+  cx: number
+  cy: number
+  w: number
+  h: number
+  leaf: boolean
+  up: boolean
+  art: Art
+  dim: boolean
+}) {
+  const a = ART[art]
+  const isBlobs = !!a.blobs
+  const items = useMemo(() => {
+    const next = steady(id)
+    const wash = !isBlobs
+    const count = wash ? (leaf ? 4 : 2) : leaf ? 8 : 4
+    const list: { dx: number; dy: number; r: number; tone: number }[] = []
+    for (let i = 0; i < count; i++) {
+      const r = (leaf ? 46 : 60) + next() * 44 + (wash ? 14 : 0)
+      const dx = (next() - 0.5) * w * (leaf ? 1.0 : 0.85)
+      // Most of the leaves are on the side where the tree grows.
+      const lift = (next() * 1.9 - 0.55) * (h / 2 + 42)
+      list.push({ dx, dy: up ? -lift : lift, r, tone: Math.floor(next() * 4) })
+    }
+    list.sort((p, q) => q.r - p.r)
+    return list
+  }, [id, w, h, leaf, up, isBlobs])
+
+  const washCount = a.wash?.length ?? 1
+  return (
+    <g data-of={id} className={dim ? 'cp-dim' : undefined} transform={`translate(${f1(cx)} ${f1(cy)})`}>
+      {isBlobs
+        ? items.map((g, i) => <circle key={i} cx={g.dx} cy={g.dy} r={g.r} fill={`url(#cp-foliage-${g.tone})`} />)
+        : items.map((g, i) => (
+            <ellipse
+              key={i}
+              cx={g.dx}
+              cy={g.dy}
+              rx={g.r * 1.15 + 14}
+              ry={g.r * 0.7 + 14}
+              fill={`url(#cp-wash-${g.tone % washCount})`}
+            />
+          ))}
+    </g>
+  )
+})
+
+const NodeClump = memo(function NodeClump({
+  id,
+  cx,
+  cy,
+  w,
+  h,
+  fill,
+  art,
+  dim,
+}: {
+  id: Id
+  cx: number
+  cy: number
+  w: number
+  h: number
+  fill: string
+  art: Art
+  dim: boolean
+}) {
+  const a = ART[art]
+  const d = useMemo(() => clumpPath(0, 0, w / 2 + 6, h / 2 + 8, steady(`${id}:c`)), [id, w, h])
+  const stroke = a.leafOutline ?? a.leaves?.[0] ?? '#86ad74'
+  return (
+    <g data-of={id} className={dim ? 'cp-dim' : undefined} transform={`translate(${f1(cx)} ${f1(cy)})`}>
+      <path className="cp-clump" d={d} fill={fill} stroke={stroke} strokeOpacity={a.leafOutline ? 0.8 : 0.45} strokeWidth="1" />
+    </g>
+  )
+})
+
+const NodeLeaves = memo(function NodeLeaves({
+  id,
+  cx,
+  cy,
+  w,
+  h,
+  art,
+  dim,
+}: {
+  id: Id
+  cx: number
+  cy: number
+  w: number
+  h: number
+  art: Art
+  dim: boolean
+}) {
+  const a = ART[art]
+  const tones = a.leaves!
+  const vein = a.leafOutline ?? a.vein
+  const { toneDs, veinD } = useMemo(() => {
+    const next = steady(`${id}:l`)
+    const rx = w / 2 + 6
+    const ry = h / 2 + 8
+    const density = a.density ?? 1
+    const [shortest, longest] = a.leafLength ?? [12, 22]
+    const widthRatio = a.leafWidth ?? 0.36
+    const count = Math.round(((Math.PI * (rx + ry)) / 26) * density)
+    const start = next() * Math.PI * 2
+    const toneParts: string[][] = tones.map(() => [])
+    const veinParts: string[] | null = vein ? [] : null
+    for (let i = 0; i < count; i++) {
+      const t = start + (i / count) * Math.PI * 2 + (next() - 0.5) * 0.25
+      const k = 0.97 + next() * 0.08
+      const x = Math.cos(t) * rx * k
+      const y = Math.sin(t) * ry * k
+      // The leaf points out from the cluster, at about a right angle to its edge.
+      const normal = (Math.atan2(Math.sin(t) / ry, Math.cos(t) / rx) * 180) / Math.PI
+      const len = (shortest + next() * (longest - shortest)) * 0.9
+      const angle = normal + (next() - 0.5) * 70
+      const tone = Math.floor(next() * 4) % tones.length
+      appendLeaf(toneParts, veinParts, tone, x, y, len, widthRatio, angle)
+    }
+    return {
+      toneDs: toneParts.map((parts) => parts.join('')),
+      veinD: veinParts ? veinParts.join('') : '',
+    }
+  }, [id, w, h, art])
+
+  return (
+    <g data-of={id} className={dim ? 'cp-dim' : undefined} transform={`translate(${f1(cx)} ${f1(cy)})`}>
+      {toneDs.map((d, i) =>
+        d ? (
+          <path
+            key={i}
+            d={d}
+            fill={tones[i]}
+            fillOpacity={a.leafOpacity ?? 0.8}
+            stroke={a.leafOutline ?? 'none'}
+            strokeWidth="0.8"
+          />
+        ) : null,
+      )}
+      {vein && veinD && <path d={veinD} fill="none" stroke={vein} strokeWidth="0.55" />}
+    </g>
+  )
+})
+
+const TwigLeaves = memo(function TwigLeaves({
+  id,
+  path,
+  toLeaf,
+  art,
+  dim,
+}: {
+  id: Id
+  path: EdgePath
+  toLeaf: boolean
+  art: Art
+  dim: boolean
+}) {
+  const a = ART[art]
+  const tones = a.leaves!
+  const vein = a.leafOutline ?? a.vein
+  const { toneDs, veinD } = useMemo(() => {
+    const next = steady(id)
+    const density = a.density ?? 1
+    const [shortest, longest] = a.leafLength ?? [12, 22]
+    const widthRatio = a.leafWidth ?? 0.36
+    const count = Math.round((toLeaf ? 16 : 7) * density)
+    const samples = 12
+    const pts: Point[] = new Array(samples + 1)
+    for (let i = 0; i <= samples; i++) pts[i] = path.pointAt(i / samples)
+    const toneParts: string[][] = tones.map(() => [])
+    const veinParts: string[] | null = vein ? [] : null
+    for (let i = 0; i < count; i++) {
+      const t = 0.42 + 0.56 * Math.sqrt(next())
+      const at = t * samples
+      const k = Math.min(samples - 1, Math.floor(at))
+      const p = pts[k]
+      const q = pts[k + 1]
+      const frac = at - k
+      const along = (Math.atan2(q.y - p.y, q.x - p.x) * 180) / Math.PI
+      const side = i % 2 === 0 ? 1 : -1
+      const len = shortest + next() * (longest - shortest)
+      const angle = along + side * (38 + next() * 28)
+      const tone = Math.floor(next() * 4) % tones.length
+      appendLeaf(toneParts, veinParts, tone, p.x + (q.x - p.x) * frac, p.y + (q.y - p.y) * frac, len, widthRatio, angle)
+    }
+    return {
+      toneDs: toneParts.map((parts) => parts.join('')),
+      veinD: veinParts ? veinParts.join('') : '',
+    }
+  }, [id, path, toLeaf, art])
+
+  return (
+    <g data-of={id} className={dim ? 'cp-dim' : undefined}>
+      {toneDs.map((d, i) =>
+        d ? (
+          <path
+            key={i}
+            d={d}
+            fill={tones[i]}
+            fillOpacity={a.leafOpacity ?? 0.8}
+            stroke={a.leafOutline ?? 'none'}
+            strokeWidth="0.8"
+          />
+        ) : null,
+      )}
+      {vein && veinD && <path d={veinD} fill="none" stroke={vein} strokeWidth="0.55" />}
+    </g>
+  )
+})
+
+const NodeFruit = memo(function NodeFruit({
+  id,
+  cx,
+  cy,
+  w,
+  h,
+  up,
+  art,
+  dim,
+}: {
+  id: Id
+  cx: number
+  cy: number
+  w: number
+  h: number
+  up: boolean
+  art: Art
+  dim: boolean
+}) {
+  const a = ART[art]
+  const items = useMemo(() => {
+    const next = steady(`${id}:f`)
+    const list: { x: number; y: number; r: number }[] = []
+    for (let i = 0; i < 3; i++) {
+      const x = (next() - 0.5) * w * 0.8
+      const hang = 9 + next() * 9
+      const y = up ? h / 2 + hang : -h / 2 - hang
+      list.push({ x, y, r: (6.5 + next() * 2.5) * a.fruitSize })
+      next()
+    }
+    return list
+  }, [id, w, h, up, a.fruitSize])
+
+  return (
+    <g data-of={id} className={dim ? 'cp-dim' : undefined} transform={`translate(${f1(cx)} ${f1(cy)})`}>
+      {items.map((f, i) => (
+        <circle
+          key={i}
+          className="cp-fruit-dot"
+          cx={f.x}
+          cy={f.y}
+          r={f.r}
+          fill="url(#cp-fruit)"
+          stroke={a.fruitOutline ?? 'none'}
+          strokeWidth="0.9"
+        />
+      ))}
+    </g>
+  )
+})
+
 /**
  * The crown of the tree: soft, round groups of leaves behind each action and each branch.
  * From a distance they join into one crown. Each group belongs to its node and moves with it.
  * An action that is done has fruit below it.
  */
-interface Twig {
-  id: Id
-  toLeaf: boolean
-  /** Points along the branch, from the goal (0) to the child (last). */
-  points: Point[]
-}
-
-const Foliage = memo(function Foliage({ nodes, roles, up, art, twigs }: { nodes: GoalNode[]; roles: Record<Id, Role>; up: boolean; art: Art; twigs: Twig[] }) {
+const Foliage = memo(function Foliage({
+  nodes,
+  edges,
+  paths,
+  main,
+  roles,
+  up,
+  art,
+  focus,
+}: {
+  nodes: GoalNode[]
+  edges: GoalEdge[]
+  paths: Record<Id, EdgePath>
+  main: Set<Id>
+  roles: Record<Id, Role>
+  up: boolean
+  art: Art
+  focus: { nodes: Set<Id>; edges: Set<Id> } | null
+}) {
   const a = ART[art]
-  const groups: { key: string; of: Id; x: number; y: number; r: number; tone: number }[] = []
-  const leaves: { key: string; of: Id; x: number; y: number; length: number; angle: number; tone: number }[] = []
-  const clumps: { key: string; of: Id; d: string; fill: string }[] = []
   const clumpTone = clumpFill(art)
   const fruitFill = artRoles(art).fruit.fill
-  const fruit: { key: string; of: Id; x: number; y: number; r: number; angle: number }[] = []
-  const density = a.density ?? 1
-  const [shortest, longest] = a.leafLength ?? [12, 22]
-  const leafLength = (r: number) => shortest + r * (longest - shortest)
   const masses = a.blobs ?? a.wash
-  for (const node of nodes) {
-    const role = roles[node.id]
-    if (role === 'root') continue
-    const next = steady(node.id)
-    const cx = node.x + node.w / 2
-    const cy = node.y + node.h / 2
-    const leaf = role === 'leaf'
-    if (masses) {
-      // Soft round masses. A wash has fewer, larger and paler ones.
-      const wash = !a.blobs
-      const count = wash ? (leaf ? 4 : 2) : leaf ? 8 : 4
-      for (let i = 0; i < count; i++) {
-        const r = (leaf ? 46 : 60) + next() * 44 + (wash ? 14 : 0)
-        const dx = (next() - 0.5) * node.w * (leaf ? 1.0 : 0.85)
-        // Most of the leaves are on the side where the tree grows.
-        const lift = (next() * 1.9 - 0.55) * (node.h / 2 + 42)
-        groups.push({ key: `${node.id}-${i}`, of: node.id, x: cx + dx, y: cy + (up ? -lift : lift), r, tone: Math.floor(next() * 4) })
-      }
-    }
-    if (leaf) {
-      // An action is in a cluster of leaves: a pale oval with a scalloped edge, as a clump of
-      // leaves has, and single leaves that grow out from its edge.
-      const rx = node.w / 2 + 6
-      const ry = node.h / 2 + 8
-      const fill = node.style.fill ?? (node.done ? fruitFill : clumpTone)
-      clumps.push({ key: `${node.id}-c`, of: node.id, d: clumpPath(cx, cy, rx, ry, next), fill })
-      if (a.leaves) {
-        const count = Math.round(((Math.PI * (rx + ry)) / 26) * density)
-        const start = next() * Math.PI * 2
-        for (let i = 0; i < count; i++) {
-          const t = start + (i / count) * Math.PI * 2 + (next() - 0.5) * 0.25
-          const k = 0.97 + next() * 0.08
-          const x = cx + Math.cos(t) * rx * k
-          const y = cy + Math.sin(t) * ry * k
-          // The leaf points out from the cluster, at about a right angle to its edge.
-          const normal = (Math.atan2(Math.sin(t) / ry, Math.cos(t) / rx) * 180) / Math.PI
-          leaves.push({ key: `${node.id}-l${i}`, of: node.id, x, y, length: leafLength(next()) * 0.9, angle: normal + (next() - 0.5) * 70, tone: Math.floor(next() * 4) })
-        }
-      }
-    }
-    if (leaf && node.done && a.fruit) {
-      for (let i = 0; i < 3; i++) {
-        const x = cx + (next() - 0.5) * node.w * 0.8
-        const hang = 9 + next() * 9
-        const y = up ? node.y + node.h + hang : node.y - hang
-        fruit.push({ key: `${node.id}-f${i}`, of: node.id, x, y, r: (6.5 + next() * 2.5) * a.fruitSize, angle: (next() - 0.5) * 16 })
-      }
-    }
-  }
-  if (a.leaves) {
-    // Single leaves on the wood: in pairs along the outer part of each branch, as on a real twig.
-    for (const twig of twigs) {
-      const next = steady(twig.id)
-      const count = Math.round((twig.toLeaf ? 16 : 7) * density)
-      const last = twig.points.length - 1
-      for (let i = 0; i < count; i++) {
-        const t = 0.42 + 0.56 * Math.sqrt(next())
-        const at = t * last
-        const k = Math.min(last - 1, Math.floor(at))
-        const p = twig.points[k]
-        const q = twig.points[k + 1]
-        const f = at - k
-        const along = (Math.atan2(q.y - p.y, q.x - p.x) * 180) / Math.PI
-        const side = i % 2 === 0 ? 1 : -1
-        leaves.push({
-          key: `${twig.id}-t${i}`,
-          of: twig.id,
-          x: p.x + (q.x - p.x) * f,
-          y: p.y + (q.y - p.y) * f,
-          length: leafLength(next()),
-          angle: along + side * (38 + next() * 28),
-          tone: Math.floor(next() * 4),
-        })
-      }
-    }
-  }
-  groups.sort((p, q) => q.r - p.r)
-  const tones = a.leaves ?? []
-  const vein = a.leafOutline ?? a.vein
   const metal = a.metal ?? ['#ecd394', '#c09a52', '#8c6c32']
   const seed = a.fruit ?? ['#f8bd6a', '#df7d33']
+  const washOpacity = a.washOpacity ?? 0.16
   return (
     <svg className="cp-foliage" aria-hidden="true">
       <defs>
@@ -1296,6 +1915,15 @@ const Foliage = memo(function Foliage({ nodes, roles, up, art, twigs }: { nodes:
             <stop offset="1" stopColor={color} stopOpacity="0.1" />
           </radialGradient>
         ))}
+        {!a.blobs &&
+          (a.wash ?? []).map((color, i) => (
+            <radialGradient key={color} id={`cp-wash-${i}`} cx="0.5" cy="0.5" r="0.5">
+              <stop offset="0" stopColor={color} stopOpacity={washOpacity} />
+              <stop offset="0.6" stopColor={color} stopOpacity={washOpacity} />
+              <stop offset="0.85" stopColor={color} stopOpacity={washOpacity * 0.45} />
+              <stop offset="1" stopColor={color} stopOpacity="0" />
+            </radialGradient>
+          ))}
         <radialGradient id="cp-fruit" cx="0.36" cy="0.3" r="0.8">
           <stop offset="0" stopColor={seed[0]} />
           <stop offset="1" stopColor={seed[1]} />
@@ -1309,55 +1937,94 @@ const Foliage = memo(function Foliage({ nodes, roles, up, art, twigs }: { nodes:
           <stop offset="0.55" stopColor={metal[1]} />
           <stop offset="1" stopColor={metal[2]} />
         </linearGradient>
-        <filter id="cp-wash" x="-30%" y="-30%" width="160%" height="160%">
-          <feGaussianBlur stdDeviation="9" />
-        </filter>
+        <radialGradient id="cp-trunk-ground">
+          <stop offset="0" stopColor="#5a4532" stopOpacity="0.34" />
+          <stop offset="1" stopColor="#5a4532" stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id="cp-trunk-round" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stopColor="#fff" stopOpacity="0.17" />
+          <stop offset="0.5" stopColor="#fff" stopOpacity="0" />
+          <stop offset="1" stopColor="#000" stopOpacity="0.2" />
+        </linearGradient>
       </defs>
-      {a.blobs && groups.map((g) => <circle key={g.key} data-of={g.of} cx={g.x} cy={g.y} r={g.r} fill={`url(#cp-foliage-${g.tone})`} />)}
-      {!a.blobs && a.wash && (
-        <g filter="url(#cp-wash)">
-          {groups.map((g) => (
-            <ellipse
-              key={g.key}
-              data-of={g.of}
-              cx={g.x}
-              cy={g.y}
-              rx={g.r * 1.15}
-              ry={g.r * 0.7}
-              fill={a.wash![g.tone % a.wash!.length]}
-              fillOpacity={a.washOpacity ?? 0.16}
+      {masses &&
+        nodes.map((node) => {
+          const role = roles[node.id]
+          if (role === 'root') return null
+          return (
+            <NodeMasses
+              key={node.id}
+              id={node.id}
+              cx={node.x + node.w / 2}
+              cy={node.y + node.h / 2}
+              w={node.w}
+              h={node.h}
+              leaf={role === 'leaf'}
+              up={up}
+              art={art}
+              dim={focus ? !focus.nodes.has(node.id) : false}
             />
-          ))}
-        </g>
-      )}
-      {clumps.map((c) => (
-        <path key={c.key} data-of={c.of} className="cp-clump" d={c.d} fill={c.fill} stroke={a.leafOutline ?? tones[0] ?? '#86ad74'} strokeOpacity={a.leafOutline ? 0.8 : 0.45} strokeWidth="1" />
-      ))}
-      {leaves.map((l) => (
-        <g key={l.key} data-of={l.of} transform={`translate(${l.x.toFixed(1)} ${l.y.toFixed(1)}) rotate(${l.angle.toFixed(1)})`}>
-          <path
-            d={leafPath(l.length, a.leafWidth ?? 0.36)}
-            fill={tones[l.tone % tones.length]}
-            fillOpacity={a.leafOpacity ?? 0.8}
-            stroke={a.leafOutline ?? 'none'}
-            strokeWidth="0.8"
+          )
+        })}
+      {nodes.map((node) =>
+        roles[node.id] === 'leaf' ? (
+          <NodeClump
+            key={node.id}
+            id={node.id}
+            cx={node.x + node.w / 2}
+            cy={node.y + node.h / 2}
+            w={node.w}
+            h={node.h}
+            fill={node.style.fill ?? (node.done ? fruitFill : clumpTone)}
+            art={art}
+            dim={focus ? !focus.nodes.has(node.id) : false}
           />
-          {vein && <line x1="1" y1="0" x2={l.length * 0.82} y2="0" stroke={vein} strokeWidth="0.55" />}
-        </g>
-      ))}
-      {fruit.map((f) => (
-        <circle
-          key={f.key}
-          data-of={f.of}
-          className="cp-fruit-dot"
-          cx={f.x}
-          cy={f.y}
-          r={f.r}
-          fill="url(#cp-fruit)"
-          stroke={a.fruitOutline ?? 'none'}
-          strokeWidth="0.9"
-        />
-      ))}
+        ) : null,
+      )}
+      {a.leaves &&
+        nodes.map((node) =>
+          roles[node.id] === 'leaf' ? (
+            <NodeLeaves
+              key={node.id}
+              id={node.id}
+              cx={node.x + node.w / 2}
+              cy={node.y + node.h / 2}
+              w={node.w}
+              h={node.h}
+              art={art}
+              dim={focus ? !focus.nodes.has(node.id) : false}
+            />
+          ) : null,
+        )}
+      {a.leaves &&
+        edges.map((edge) =>
+          paths[edge.id] && main.has(edge.id) ? (
+            <TwigLeaves
+              key={edge.id}
+              id={edge.id}
+              path={paths[edge.id]}
+              toLeaf={roles[edge.child] === 'leaf'}
+              art={art}
+              dim={focus ? !focus.edges.has(edge.id) : false}
+            />
+          ) : null,
+        )}
+      {a.fruit &&
+        nodes.map((node) =>
+          roles[node.id] === 'leaf' && node.done ? (
+            <NodeFruit
+              key={node.id}
+              id={node.id}
+              cx={node.x + node.w / 2}
+              cy={node.y + node.h / 2}
+              w={node.w}
+              h={node.h}
+              up={up}
+              art={art}
+              dim={focus ? !focus.nodes.has(node.id) : false}
+            />
+          ) : null,
+        )}
     </svg>
   )
 })
@@ -1366,7 +2033,7 @@ const Foliage = memo(function Foliage({ nodes, roles, up, art, twigs }: { nodes:
  * A temporary choice at the bottom right of the canvas: the owner compares the art options
  * of the Tree mode and keeps one. Then this control goes away.
  */
-function ArtPicker() {
+const ArtPicker = memo(function ArtPicker() {
   const art = useStore((s) => s.art)
   return (
     <div className="cp-art-pick" title="The art of the Tree mode (a trial: compare the options)">
@@ -1386,7 +2053,7 @@ function ArtPicker() {
       </button>
     </div>
   )
-}
+})
 
 /** Shows the art before or after the current one in the list. */
 function stepArt(step: number) {
@@ -1394,26 +2061,20 @@ function stepArt(step: number) {
   setArt(ART_ORDER[(at + step + ART_ORDER.length) % ART_ORDER.length])
 }
 
-/** A leaf along the x axis, from its stem at (0, 0) to its tip at (length, 0). */
 /** A pale oval with a scalloped edge: the outline of a cluster of leaves. */
 function clumpPath(cx: number, cy: number, rx: number, ry: number, next: () => number): string {
   const n = Math.max(10, Math.round((Math.PI * (rx + ry)) / 30))
   const start = next() * ((Math.PI * 2) / n)
-  const at = (t: number, k: number) => `${(cx + Math.cos(t) * rx * k).toFixed(1)} ${(cy + Math.sin(t) * ry * k).toFixed(1)}`
-  const corners = Array.from({ length: n }, (_, i) => start + (i / n) * Math.PI * 2)
-  let d = `M ${at(corners[0], 0.98)}`
+  const at = (t: number, k: number) => `${f1(cx + Math.cos(t) * rx * k)} ${f1(cy + Math.sin(t) * ry * k)}`
+  const step = (Math.PI * 2) / n
+  const parts: string[] = [`M ${at(start, 0.98)}`]
   for (let i = 0; i < n; i++) {
-    const t0 = corners[i]
-    const t1 = i + 1 < n ? corners[i + 1] : corners[0] + Math.PI * 2
-    d += ` Q ${at((t0 + t1) / 2, 1.1 + next() * 0.06)} ${at(t1, 0.97 + next() * 0.03)}`
+    const t0 = start + i * step
+    const t1 = t0 + step
+    parts.push(`Q ${at((t0 + t1) * 0.5, 1.1 + next() * 0.06)} ${at(t1, 0.97 + next() * 0.03)}`)
   }
-  return d + ' Z'
-}
-
-function leafPath(length: number, width: number): string {
-  const w = length * width
-  const f = (v: number) => v.toFixed(1)
-  return `M 0 0 C ${f(length * 0.3)} ${f(-w)}, ${f(length * 0.75)} ${f(-w * 0.8)}, ${f(length)} 0 C ${f(length * 0.75)} ${f(w * 0.8)}, ${f(length * 0.3)} ${f(w)}, 0 0 Z`
+  parts.push('Z')
+  return parts.join(' ')
 }
 
 function autoSize(el: HTMLTextAreaElement | null) {
@@ -1514,7 +2175,8 @@ const EdgeView = memo(function EdgeView({ edge, art, path, selected, danger, zIn
   const natural = wood ? toneFrom : tree ? palette.vine : EDGE_COLOR
   const color = danger ? DANGER : (edge.style.color ?? natural)
   // A branch with no colour of its own changes from wood to a green shoot along its length.
-  const graded = wood && !danger && !edge.style.color
+  // Skip the SVG linearGradient when both ends have the exact same colour.
+  const graded = wood && !danger && !edge.style.color && toneFrom !== toneTo
   const gradientId = `branch-${edge.id}`
   const width = (edge.style.width ?? 1.5) + (danger ? 1.5 : 0)
   const head = 8 + width * 1.5
@@ -1524,27 +2186,45 @@ const EdgeView = memo(function EdgeView({ edge, art, path, selected, danger, zIn
   const limb = wood ? woodWidth(load) * 1.12 * palette.thickness : width
   const twig = (tip ? 4 : woodWidth(load) * 0.92) * (wood ? Math.max(0.6, palette.thickness) : 1)
   const card = edge.card
+  const branchD = useMemo(() => (wood ? branchShape(path, limb, twig) : ''), [wood, path, limb, twig])
+  const startHeadD = useMemo(
+    () => (heads && (arrow === 'toGoal' || arrow === 'both') ? arrowhead(path.start, path.startOut, head) : ''),
+    [heads, arrow, path, head],
+  )
+  const endHeadD = useMemo(
+    () => (heads && (arrow === 'toAction' || arrow === 'both') ? arrowhead(path.end, path.endOut, head) : ''),
+    [heads, arrow, path, head],
+  )
   // The line from a reason to its edge shows only when the reason is clearly away from the edge.
   // It goes to the nearest point of the edge. A short line, or a line along the edge, looks like a defect.
-  let leader: { from: Point; to: Point } | null = null
-  if (reasons && card) {
+  const leader = useMemo(() => {
+    if (!reasons || !card) return null
     const at = { x: path.anchor.x + card.dx, y: path.anchor.y + card.dy }
     let near = path.anchor
     let least = Infinity
     for (let i = 0; i <= 24; i++) {
       const p = path.pointAt(i / 24)
-      const d = Math.hypot(p.x - at.x, p.y - at.y)
-      if (d < least) {
-        least = d
+      const dx = p.x - at.x
+      const dy = p.y - at.y
+      const d2 = dx * dx + dy * dy
+      if (d2 < least) {
+        least = d2
         near = p
       }
     }
     const gapX = Math.abs(near.x - at.x) - card.w / 2
     const gapY = Math.abs(near.y - at.y) - (cardHeights.get(edge.id) ?? 40) / 2
-    if (gapX > 40 || gapY > 40) leader = { from: near, to: at }
-  }
+    return gapX > 40 || gapY > 40 ? { from: near, to: at } : null
+  }, [reasons, card, path, edge.id])
   return (
     <svg className={`cp-edge${dim && !danger ? ' cp-dim' : ''}`} style={{ zIndex }} data-edge={edge.id} data-parent={edge.parent} data-child={edge.child}>
+      <path
+        d={path.d}
+        className="cp-edge-hit"
+        data-kind="edge"
+        data-id={edge.id}
+        style={wood ? { strokeWidth: Math.max(14, (limb + twig) / 2 + 8) } : undefined}
+      />
       {selected ? (
         <path d={path.d} className="cp-edge-halo" style={wood ? { strokeWidth: limb + 10 } : undefined} />
       ) : (
@@ -1568,9 +2248,9 @@ const EdgeView = memo(function EdgeView({ edge, art, path, selected, danger, zIn
               </linearGradient>
             </defs>
           )}
-          <path d={branchShape(path, limb, twig)} className="cp-branch" fill={graded ? `url(#${gradientId})` : color} />
+          <path d={branchD} className="cp-branch" fill={graded ? `url(#${gradientId})` : color} />
           {/* Hatched wood: fine lines cut across the wood. */}
-          {palette.woodFill === 'hatch' && !danger && <path d={branchShape(path, limb, twig)} fill="url(#cp-hatch)" />}
+          {palette.woodFill === 'hatch' && !danger && <path d={branchD} fill="url(#cp-hatch)" />}
         </>
       ) : (
         <path
@@ -1581,15 +2261,8 @@ const EdgeView = memo(function EdgeView({ edge, art, path, selected, danger, zIn
           strokeDasharray={edge.style.dash ? '7 6' : undefined}
         />
       )}
-      {heads && (arrow === 'toGoal' || arrow === 'both') && <path d={arrowhead(path.start, path.startOut, head)} fill={color} />}
-      {heads && (arrow === 'toAction' || arrow === 'both') && <path d={arrowhead(path.end, path.endOut, head)} fill={color} />}
-      <path
-        d={path.d}
-        className="cp-edge-hit"
-        data-kind="edge"
-        data-id={edge.id}
-        style={wood ? { strokeWidth: Math.max(14, (limb + twig) / 2 + 8) } : undefined}
-      />
+      {startHeadD && <path d={startHeadD} fill={color} />}
+      {endHeadD && <path d={endHeadD} fill={color} />}
     </svg>
   )
 })
@@ -1607,7 +2280,8 @@ const CardView = memo(function CardView({ edge, mid, selected, editing, dim }: C
   const ref = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     if (ref.current) cardHeights.set(edge.id, ref.current.offsetHeight)
-  })
+  }, [edge.id, card?.text, card?.w, editing])
+  useEffect(() => () => void cardHeights.delete(edge.id), [edge.id])
   if (!card) return null
   return (
     <div
@@ -1615,7 +2289,11 @@ const CardView = memo(function CardView({ edge, mid, selected, editing, dim }: C
       className={`cp-card ${selected ? 'cp-card-selected' : ''}${dim ? ' cp-dim' : ''}`}
       data-kind="card"
       data-id={edge.id}
-      style={{ left: mid.x + card.dx, top: mid.y + card.dy, width: card.w, borderColor: edge.style.color ?? undefined }}
+      style={{
+        transform: `translate3d(${mid.x + card.dx}px, ${mid.y + card.dy}px, 0) translate(-50%, -50%)`,
+        width: card.w,
+        borderColor: edge.style.color ?? undefined,
+      }}
     >
       {editing ? (
         <textarea
@@ -1931,41 +2609,88 @@ function ContextMenu({ at, roles, close }: { at: MenuAt; roles: Record<Id, Role>
 
 const COLOR_NAMES = ['Dark green', 'Green', 'Pale green', 'White', 'Yellow', 'Orange', 'Red', 'Pink']
 
-function SelectionToolbar({ roles }: { roles: Record<Id, Role> }) {
-  const doc = useStore((s) => s.doc)
-  const selection = useStore((s) => s.selection)
-  if (selection.length === 0) return null
-
-  const nodeIds = selection.filter((id) => doc.nodes[id])
-  const edgeIds = selection.filter((id) => doc.edges[id])
-  if (nodeIds.length + edgeIds.length === 0) return null
-
-  const firstNode = nodeIds.length > 0 ? doc.nodes[nodeIds[0]] : null
-  const firstEdge = edgeIds.length > 0 ? doc.edges[edgeIds[0]] : null
-  const onlyEdges = nodeIds.length === 0 && firstEdge !== null
-  const groupIds = new Set(selection.map((id) => (doc.nodes[id] ?? doc.edges[id])?.groupId))
-  const grouped = selection.some((id) => (doc.nodes[id] ?? doc.edges[id])?.groupId)
-  // Items that are one group already cannot become a group again.
-  const oneGroup = groupIds.size === 1 && !groupIds.has(undefined)
-  const onlyActions = nodeIds.length > 0 && edgeIds.length === 0 && nodeIds.every((id) => roles[id] === 'leaf')
-  const allDone = onlyActions && nodeIds.every((id) => doc.nodes[id].done)
-  const isVine = (doc.settings.look ?? 'plain') === 'tree' && edgeIds.length === 1 && !mainEdges(doc).has(edgeIds[0])
-  const current = firstNode?.style.fill ?? firstEdge?.style.color ?? '#2e7d5b'
-  const picked = (firstNode ? firstNode.style.fill : firstEdge?.style.color)?.toLowerCase()
-  const dashed = onlyEdges && edgeIds.every((id) => doc.edges[id].style.dash)
-
-  // The name of the selection. The strip is not adjacent to the selection, thus it says what it changes.
-  let what = `${selection.length} items`
-  if (selection.length === 1 && firstNode) what = roles[firstNode.id] === 'leaf' ? 'Action' : roles[firstNode.id] === 'root' ? 'Root goal' : 'Goal'
-  else if (selection.length === 1) what = 'Edge'
-  else if (edgeIds.length === 0) what = `${nodeIds.length} nodes`
-  else if (nodeIds.length === 0) what = `${edgeIds.length} edges`
+const SelectionToolbar = memo(function SelectionToolbar({ roles, main }: { roles: Record<Id, Role>; main: Set<Id> }) {
+  const view = useStore(
+    useShallow((s) => {
+      const { doc, selection } = s
+      if (selection.length === 0) return { show: false as const }
+      let nodeCount = 0
+      let edgeCount = 0
+      let firstNode: GoalNode | null = null
+      let firstEdge: GoalEdge | null = null
+      let grouped = false
+      let firstGroupId: Id | undefined
+      let multipleGroupValues = false
+      let allLeaf = true
+      let allDone = true
+      let allDashed = true
+      let anyBend = false
+      for (let i = 0; i < selection.length; i++) {
+        const id = selection[i]
+        const n = doc.nodes[id]
+        const e = n ? undefined : doc.edges[id]
+        if (!n && !e) continue
+        const g = (n ?? e)!.groupId
+        if (g) grouped = true
+        if (nodeCount + edgeCount === 0) firstGroupId = g
+        else if (g !== firstGroupId) multipleGroupValues = true
+        if (n) {
+          if (!firstNode) firstNode = n
+          nodeCount++
+          if (roles[id] !== 'leaf') allLeaf = false
+          if (!n.done) allDone = false
+        } else if (e) {
+          if (!firstEdge) firstEdge = e
+          edgeCount++
+          if (!e.style.dash) allDashed = false
+          if (e.bend) anyBend = true
+        }
+      }
+      if (nodeCount + edgeCount === 0) return { show: false as const }
+      const onlyEdges = nodeCount === 0 && firstEdge !== null
+      const oneGroup = !multipleGroupValues && firstGroupId !== undefined
+      const onlyActions = nodeCount > 0 && edgeCount === 0 && allLeaf
+      const isVine = (doc.settings.look ?? 'plain') === 'tree' && edgeCount === 1 && firstEdge !== null && !main.has(firstEdge.id)
+      const current = firstNode?.style.fill ?? firstEdge?.style.color ?? '#2e7d5b'
+      const picked = (firstNode ? firstNode.style.fill : firstEdge?.style.color)?.toLowerCase() ?? ''
+      let what = `${selection.length} items`
+      if (selection.length === 1 && firstNode) what = roles[firstNode.id] === 'leaf' ? 'Action' : roles[firstNode.id] === 'root' ? 'Root goal' : 'Goal'
+      else if (selection.length === 1) what = 'Edge'
+      else if (edgeCount === 0) what = `${nodeCount} nodes`
+      else if (nodeCount === 0) what = `${edgeCount} edges`
+      return {
+        show: true as const,
+        selCount: selection.length,
+        nodeCount,
+        edgeCount,
+        onlyEdges,
+        oneGroup,
+        grouped,
+        onlyActions,
+        allDone: onlyActions && allDone,
+        isVine,
+        current,
+        picked,
+        dashed: onlyEdges && allDashed,
+        anyBend,
+        what,
+        firstEdgeId: firstEdge?.id ?? '',
+        firstEdgeKind: firstEdge?.kind ?? ('curved' as EdgeKind),
+        firstEdgeArrow: firstEdge ? (firstEdge.arrowhead ?? doc.settings.arrowhead) : doc.settings.arrowhead,
+        firstEdgeHasCard: !!firstEdge?.card,
+      }
+    }),
+  )
+  if (!view.show) return null
 
   const paint = (color: string, live: boolean) => {
-    if (onlyEdges) {
+    const s = getState()
+    if (view.onlyEdges) {
+      const edgeIds = s.selection.filter((id) => s.doc.edges[id])
       if (live) preview((d) => patchItems(d, edgeIds, (e) => ({ style: { ...(e as GoalEdge).style, color } })))
       else setEdges((e) => ({ style: { ...e.style, color } }))
     } else if (live) {
+      const nodeIds = s.selection.filter((id) => s.doc.nodes[id])
       preview((d) => patchItems(d, nodeIds, (n) => ({ style: { ...(n as GoalNode).style, fill: color, stroke: undefined, textColor: undefined } })))
     } else {
       setNodeStyle({ fill: color, stroke: undefined, textColor: undefined })
@@ -1974,14 +2699,14 @@ function SelectionToolbar({ roles }: { roles: Record<Id, Role> }) {
 
   return (
     <div className="cp-toolbar" role="toolbar" aria-label="Selection" data-testid="selection-toolbar" onPointerDown={(e) => e.stopPropagation()}>
-      <span className="cp-toolbar-what">{what}</span>
-      {onlyActions && (
+      <span className="cp-toolbar-what">{view.what}</span>
+      {view.onlyActions && (
         // The command of a short visit comes first: before the colours.
-        <button className="cp-text-button cp-done-button" title="Mark this action as done, or not done  D" aria-pressed={allDone} onClick={toggleDone}>
-          <Icon name="check" /> {allDone ? 'Done' : 'Mark as done'}
+        <button className="cp-text-button cp-done-button" title="Mark this action as done, or not done  D" aria-pressed={view.allDone} onClick={toggleDone}>
+          <Icon name="check" /> {view.allDone ? 'Done' : 'Mark as done'}
         </button>
       )}
-      {(nodeIds.length > 0 || onlyEdges) && (
+      {(view.nodeCount > 0 || view.onlyEdges) && (
         <>
           <span className="cp-sep" />
           <div className="cp-swatches" role="group" aria-label="Colour">
@@ -1992,39 +2717,39 @@ function SelectionToolbar({ roles }: { roles: Record<Id, Role> }) {
                 style={{ background: color }}
                 title={COLOR_NAMES[i]}
                 aria-label={COLOR_NAMES[i]}
-                aria-pressed={picked === color.toLowerCase()}
+                aria-pressed={view.picked === color.toLowerCase()}
                 onClick={() => paint(color, false)}
               />
             ))}
-            <ColorInput value={current} title="Other colour" onPick={(color) => paint(color, true)} />
+            <ColorInput value={view.current} title="Other colour" onPick={(color) => paint(color, true)} />
             <button
               className="cp-icon-button"
               title="Default colour"
               aria-label="Default colour"
-              onClick={() => (onlyEdges ? setEdges((e) => ({ style: { ...e.style, color: undefined } })) : setNodeStyle(null))}
+              onClick={() => (view.onlyEdges ? setEdges((e) => ({ style: { ...e.style, color: undefined } })) : setNodeStyle(null))}
             >
               <Icon name="none" />
             </button>
           </div>
         </>
       )}
-      {(isVine || nodeIds.length > 0) && <span className="cp-sep" />}
-      {isVine && (
-        <button className="cp-text-button" title="Draw this edge as the wood branch of the item" onClick={() => makeMainBranch(edgeIds[0])}>
+      {(view.isVine || view.nodeCount > 0) && <span className="cp-sep" />}
+      {view.isVine && (
+        <button className="cp-text-button" title="Draw this edge as the wood branch of the item" onClick={() => makeMainBranch(view.firstEdgeId)}>
           Main branch
         </button>
       )}
-      {nodeIds.length > 0 && isVine && <span className="cp-sep" />}
-      {nodeIds.length > 0 && (
+      {view.nodeCount > 0 && view.isVine && <span className="cp-sep" />}
+      {view.nodeCount > 0 && (
         <button className="cp-icon-button" title="Turn 90°" aria-label="Turn 90°" onClick={rotateSelection}>
           <Icon name="rotate" />
         </button>
       )}
-      {onlyEdges && firstEdge && (
+      {view.onlyEdges && view.firstEdgeId && (
         <>
           <span className="cp-sep" />
           <select
-            value={firstEdge.kind}
+            value={view.firstEdgeKind}
             title="Edge type"
             aria-label="Edge type"
             onChange={(e) => setEdges(() => ({ kind: e.target.value as EdgeKind, bend: null }))}
@@ -2034,7 +2759,7 @@ function SelectionToolbar({ roles }: { roles: Record<Id, Role> }) {
             <option value="elbow">Elbow</option>
           </select>
           <select
-            value={firstEdge.arrowhead ?? doc.settings.arrowhead}
+            value={view.firstEdgeArrow}
             title="Arrowhead"
             aria-label="Arrowhead"
             onChange={(e) => setEdges(() => ({ arrowhead: e.target.value as ArrowheadSetting }))}
@@ -2046,31 +2771,31 @@ function SelectionToolbar({ roles }: { roles: Record<Id, Role> }) {
           </select>
           <button
             className="cp-text-button"
-            aria-pressed={dashed}
-            title={dashed ? 'Dashed line: on. Click for a solid line' : 'Dashed line: off. Click for a dashed line'}
-            onClick={() => setEdges((e) => ({ style: { ...e.style, dash: !dashed } }))}
+            aria-pressed={view.dashed}
+            title={view.dashed ? 'Dashed line: on. Click for a solid line' : 'Dashed line: off. Click for a dashed line'}
+            onClick={() => setEdges((e) => ({ style: { ...e.style, dash: !view.dashed } }))}
           >
             <Icon name="dash" /> Dash
           </button>
-          {edgeIds.some((id) => doc.edges[id].bend) && (
+          {view.anyBend && (
             <button className="cp-text-button" title="Remove the bend" onClick={() => setEdges(() => ({ bend: null }))}>
               Straighten
             </button>
           )}
-          {edgeIds.length === 1 && (
-            <button className="cp-text-button" title="Write the reason for this edge" onClick={() => startEditing({ kind: 'card', id: edgeIds[0] })}>
-              {firstEdge.card ? 'Edit the reason' : 'Add a reason'}
+          {view.edgeCount === 1 && (
+            <button className="cp-text-button" title="Write the reason for this edge" onClick={() => startEditing({ kind: 'card', id: view.firstEdgeId })}>
+              {view.firstEdgeHasCard ? 'Edit the reason' : 'Add a reason'}
             </button>
           )}
         </>
       )}
-      {(selection.length > 1 || grouped) && <span className="cp-sep" />}
-      {selection.length > 1 && !oneGroup && (
+      {(view.selCount > 1 || view.grouped) && <span className="cp-sep" />}
+      {view.selCount > 1 && !view.oneGroup && (
         <button className="cp-text-button" title={`Group  ${MOD}+G`} onClick={group}>
           Group
         </button>
       )}
-      {grouped && (
+      {view.grouped && (
         <button className="cp-text-button" title={`Ungroup  ${MOD}+Shift+G`} onClick={ungroup}>
           Ungroup
         </button>
@@ -2087,7 +2812,7 @@ function SelectionToolbar({ roles }: { roles: Record<Id, Role> }) {
       </button>
     </div>
   )
-}
+})
 
 // ---------------------------------------------------------------------------
 // Top bar, empty canvas, zoom controls, message
@@ -2151,13 +2876,13 @@ const SHORTCUTS: [string, [string, string][]][] = [
   ],
 ]
 
-function TopBar() {
+const TopBar = memo(function TopBar() {
   const canUndo = useStore((s) => s.past.length > 0)
   const canRedo = useStore((s) => s.future.length > 0)
   const look = useStore((s) => s.doc.settings.look ?? 'plain')
   const direction = useStore((s) => (s.doc.settings.direction === 'up' ? 'up' : 'down'))
   const reasons = useStore((s) => s.doc.settings.showReasons !== false)
-  const empty = useStore((s) => Object.keys(s.doc.nodes).length === 0)
+  const empty = useStore((s) => getNodeCount(s.doc.nodes) === 0)
   return (
     <header className="cp-top">
       <strong>Tree of Life</strong>
@@ -2232,37 +2957,74 @@ function TopBar() {
       </Popover>
     </header>
   )
+})
+
+const leafIdsCache = new WeakMap<Record<Id, GoalEdge>, Id[]>()
+function leafIdsOf(edges: Record<Id, GoalEdge>): Id[] {
+  let cached = leafIdsCache.get(edges)
+  if (!cached) {
+    const withParent = new Set<Id>()
+    const withChild = new Set<Id>()
+    for (const id in edges) {
+      const e = edges[id]
+      withParent.add(e.child)
+      withChild.add(e.parent)
+    }
+    cached = []
+    for (const id of withParent) if (!withChild.has(id)) cached.push(id)
+    leafIdsCache.set(edges, cached)
+  }
+  return cached
 }
 
 /** How many actions are done. This is the number that a review of the tree starts with. */
-function Progress() {
-  const doc = useStore((s) => s.doc)
-  const counts = useMemo(() => {
-    const roles = rolesOf(doc)
-    const actions = Object.values(doc.nodes).filter((n) => roles[n.id] === 'leaf')
-    return { all: actions.length, done: actions.filter((n) => n.done).length }
-  }, [doc.nodes, doc.edges])
-  // One node with no parent and no child is a goal, not an action.
-  if (counts.all === 0 || Object.keys(doc.edges).length === 0) return null
+const progressKeyCache = new WeakMap<GoalDocument, string>()
+function progressKeyOf(doc: GoalDocument): string {
+  const cached = progressKeyCache.get(doc)
+  if (cached !== undefined) return cached
+  const leaves = leafIdsOf(doc.edges)
+  if (leaves.length === 0) {
+    progressKeyCache.set(doc, '')
+    return ''
+  }
+  let all = 0
+  let done = 0
+  for (let i = 0; i < leaves.length; i++) {
+    const n = doc.nodes[leaves[i]]
+    if (!n) continue
+    all++
+    if (n.done) done++
+  }
+  const key = all === 0 ? '' : `${done}/${all}`
+  progressKeyCache.set(doc, key)
+  return key
+}
+
+const Progress = memo(function Progress() {
+  const key = useStore((s) => progressKeyOf(s.doc))
+  if (!key) return null
+  const slash = key.indexOf('/')
+  const done = Number(key.slice(0, slash))
+  const all = Number(key.slice(slash + 1))
   return (
-    <span className={`cp-progress${counts.done === counts.all ? ' cp-progress-full' : ''}`} title={`${counts.done} of ${counts.all} actions done. Actions are the nodes with no child.`}>
+    <span className={`cp-progress${done === all ? ' cp-progress-full' : ''}`} title={`${done} of ${all} actions done. Actions are the nodes with no child.`}>
       <svg viewBox="0 0 20 20" aria-hidden="true">
         {/* A ring with a pie in it: the pie is the part that is done. An open arc looks like a busy spinner. */}
         <circle className="cp-progress-ring" cx="10" cy="10" r="8.2" />
-        <circle className="cp-progress-pie" cx="10" cy="10" r="3.6" pathLength="100" strokeDasharray={`${(counts.done / counts.all) * 100} 100`} />
+        <circle className="cp-progress-pie" cx="10" cy="10" r="3.6" pathLength="100" strokeDasharray={`${(done / all) * 100} 100`} />
       </svg>
-      <span className="cp-progress-long">{counts.done === counts.all ? `All ${counts.all} actions done` : `${counts.done} of ${counts.all} actions done`}</span>
-      <span className="cp-progress-short" aria-hidden="true" title={`${counts.done} of ${counts.all} actions done`}>
-        {counts.done}/{counts.all}
+      <span className="cp-progress-long">{done === all ? `All ${all} actions done` : `${done} of ${all} actions done`}</span>
+      <span className="cp-progress-short" aria-hidden="true" title={`${done} of ${all} actions done`}>
+        {done}/{all}
       </span>
     </span>
   )
-}
+})
 
 const ROLE_NAMES: Record<Role, string> = { root: 'root goal', middle: 'goal', leaf: 'action' }
 
 /** Tells a screen reader which item is selected. It is not visible. */
-function Announce({ roles }: { roles: Record<Id, Role> }) {
+const Announce = memo(function Announce({ roles }: { roles: Record<Id, Role> }) {
   const text = useStore((s) => {
     const ids = s.selection
     if (ids.length === 0) return ''
@@ -2280,10 +3042,10 @@ function Announce({ roles }: { roles: Record<Id, Role> }) {
       {text}
     </div>
   )
-}
+})
 
 /** The canvas with no goals: it tells you what a root is, and how to start. */
-function EmptyState() {
+const EmptyState = memo(function EmptyState() {
   const first = useRef<HTMLButtonElement>(null)
   // The first step gets the keyboard focus, so that Enter starts it. A control that has the focus keeps it.
   useEffect(() => {
@@ -2303,7 +3065,7 @@ function EmptyState() {
       </div>
     </div>
   )
-}
+})
 
 /** What a drag does, shown while it is in progress. */
 const GESTURE_HINTS: Record<string, string> = {
@@ -2331,7 +3093,7 @@ const FOCUS_LEVELS: Record<FocusMode, string> = { path: 'Levels below', up: 'Lev
  */
 function FocusControl({ focused }: { focused: Set<Id> | null }) {
   const prefs = useStore((s) => s.focus)
-  const total = useStore((s) => Object.keys(s.doc.nodes).length)
+  const total = useStore((s) => getNodeCount(s.doc.nodes))
   const n = prefs.levels[prefs.mode]
   const name = FOCUS_MODES.find(([m]) => m === prefs.mode)![1]
   // The numbers: 1 to 5 steps, then all.
@@ -2390,14 +3152,14 @@ function FocusControl({ focused }: { focused: Set<Id> | null }) {
   )
 }
 
-function StatusBar({ mode, focused }: { mode: string; focused: Set<Id> | null }) {
-  const zoom = useStore((s) => s.view.k)
+const StatusBar = memo(function StatusBar({ mode, focused }: { mode: string; focused: Set<Id> | null }) {
+  const zoomPct = useStore((s) => Math.round(s.view.k * 100))
   const tool = useStore((s) => s.tool)
-  const nodes = useStore((s) => Object.keys(s.doc.nodes).length)
+  const nodes = useStore((s) => getNodeCount(s.doc.nodes))
   const turnedNow = useStore((s) => (mode === 'rotate' && s.selection.length > 0 ? (s.doc.nodes[s.selection[0]]?.rotation ?? 0) : null))
-  const first = useStore((s) => s.selection.length === 1 && Object.keys(s.doc.nodes).length === 1 && Object.keys(s.doc.edges).length === 0)
+  const first = useStore((s) => s.selection.length === 1 && getNodeCount(s.doc.nodes) === 1 && getEdgeCount(s.doc.edges) === 0)
   // Far away the reasons hide (see .cp-far). The note tells you why they do not show.
-  const farReasons = useStore((s) => s.view.k < 0.5 && s.doc.settings.showReasons !== false && Object.values(s.doc.edges).some((e) => e.card?.text))
+  const farReasons = useStore((s) => s.view.k < 0.5 && s.doc.settings.showReasons !== false && hasAnyCard(s.doc.edges))
   // One node is selected: its handles are new to most people, so the bar names them.
   const soloNode = useStore((s) => s.selection.length === 1 && !!s.doc.nodes[s.selection[0]] && !s.editing && s.view.k >= 0.5)
   const idle = tool === 'hand'
@@ -2429,11 +3191,11 @@ function StatusBar({ mode, focused }: { mode: string; focused: Set<Id> | null })
         <button className="cp-icon-button" title="Zoom out" aria-label="Zoom out" onClick={() => zoomBy(1 / 1.3)}>
           <Icon name="minus" />
         </button>
-        <button className="cp-zoom" title={`Zoom to 100%  ${MOD}+1`} aria-label={`Zoom ${Math.round(zoom * 100)}%. Zoom to 100%`} onClick={() => {
+        <button className="cp-zoom" title={`Zoom to 100%  ${MOD}+1`} aria-label={`Zoom ${zoomPct}%. Zoom to 100%`} onClick={() => {
             const el = document.querySelector<HTMLElement>('[data-testid="canvas"]')
             if (el) zoomToActual({ x: el.clientWidth / 2, y: el.clientHeight / 2 })
           }}>
-          {Math.round(zoom * 100)}%
+          {zoomPct}%
         </button>
         <button className="cp-icon-button" title="Zoom in" aria-label="Zoom in" onClick={() => zoomBy(1.3)}>
           <Icon name="plus" />
@@ -2452,9 +3214,9 @@ function StatusBar({ mode, focused }: { mode: string; focused: Set<Id> | null })
       )}
     </>
   )
-}
+})
 
-function ToastView() {
+const ToastView = memo(function ToastView() {
   const toast = useStore((s) => s.toast)
   if (!toast) return null
   return (
@@ -2472,7 +3234,7 @@ function ToastView() {
       )}
     </div>
   )
-}
+})
 
 export default function CustomProto() {
   useEffect(() => {

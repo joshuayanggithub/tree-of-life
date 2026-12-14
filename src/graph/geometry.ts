@@ -119,23 +119,37 @@ function cubicAt(p0: Point, p1: Point, p2: Point, p3: Point, t: number): Point {
   }
 }
 
-function polylineAt(points: Point[], t: number): Point {
-  const lengths = points.slice(1).map((p, i) => length(sub(p, points[i])))
-  const total = lengths.reduce((a, b) => a + b, 0)
-  let remaining = Math.min(1, Math.max(0, t)) * total
-  for (let i = 0; i < lengths.length; i++) {
-    if (remaining <= lengths[i] || i === lengths.length - 1) {
-      return lerp(points[i], points[i + 1], lengths[i] < 1e-9 ? 0 : remaining / lengths[i])
-    }
-    remaining -= lengths[i]
+function polylineSampler(points: Point[]): (t: number) => Point {
+  const segCount = points.length - 1
+  const lengths = new Float64Array(segCount)
+  let total = 0
+  for (let i = 0; i < segCount; i++) {
+    const len = Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y)
+    lengths[i] = len
+    total += len
   }
-  return points[points.length - 1]
+  return (t: number): Point => {
+    let remaining = Math.min(1, Math.max(0, t)) * total
+    for (let i = 0; i < segCount; i++) {
+      const len = lengths[i]
+      if (remaining <= len || i === segCount - 1) {
+        const k = len < 1e-9 ? 0 : remaining / len
+        const a = points[i]
+        const b = points[i + 1]
+        return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k }
+      }
+      remaining -= len
+    }
+    return points[segCount]
+  }
 }
 
 const f = (n: number): string => (Math.round(n * 100) / 100).toString()
 
+const cubicControlMap = new WeakMap<EdgePath, readonly [Point, Point, Point, Point]>()
+
 function cubicPath(p0: Point, p1: Point, p2: Point, p3: Point): EdgePath {
-  return {
+  const path: EdgePath = {
     start: p0,
     end: p3,
     d: `M ${f(p0.x)} ${f(p0.y)} C ${f(p1.x)} ${f(p1.y)}, ${f(p2.x)} ${f(p2.y)}, ${f(p3.x)} ${f(p3.y)}`,
@@ -145,6 +159,8 @@ function cubicPath(p0: Point, p1: Point, p2: Point, p3: Point): EdgePath {
     startOut: unit(sub(p0, p1), unit(sub(p0, p3))),
     endOut: unit(sub(p3, p2), unit(sub(p3, p0))),
   }
+  cubicControlMap.set(path, [p0, p1, p2, p3])
+  return path
 }
 
 /** The side of a box that points to a second box: the two ends of an edge with no bend use it. */
@@ -245,7 +261,7 @@ export function edgePath(
       d: `M ${f(start.x)} ${f(start.y)} L ${f(corner1.x)} ${f(corner1.y)} L ${f(corner2.x)} ${f(corner2.y)} L ${f(end.x)} ${f(end.y)}`,
       mid: lerp(corner1, corner2, 0.5),
       anchor: lerp(corner1, corner2, 0.5),
-      pointAt: (t) => polylineAt([start, corner1, corner2, end], t),
+      pointAt: polylineSampler([start, corner1, corner2, end]),
       startOut: unit(sub(start, corner1), unit(sub(start, end))),
       endOut: unit(sub(end, corner2), unit(sub(end, start))),
     }
@@ -272,30 +288,204 @@ export function edgePath(
 }
 
 /**
+ * Lightweight curve sampler for edge routing: computes only endpoints and sampling,
+ * skipping SVG path string formatting and arrowhead normals.
+ */
+export interface EdgeCurve {
+  start: Point
+  end: Point
+  pointAt: (t: number) => Point
+}
+
+function cubicCurve(p0: Point, p1: Point, p2: Point, p3: Point): EdgeCurve {
+  return {
+    start: p0,
+    end: p3,
+    pointAt: (t) => cubicAt(p0, p1, p2, p3, t),
+  }
+}
+
+export function edgeCurve(
+  edge: Pick<GoalEdge, 'kind' | 'bend' | 'parentPin' | 'childPin'>,
+  parent: Box,
+  child: Box,
+  organic = false,
+): EdgeCurve {
+  const c0 = center(parent)
+  const c1 = center(child)
+
+  if (edge.bend) {
+    const m = bendPoint(c0, c1, edge.bend)
+    const edgeOf = organic ? ovalPoint : borderPoint
+    const start = edge.parentPin ? pinPoint(parent, edge.parentPin) : edgeOf(parent, m)
+    const end = edge.childPin ? pinPoint(child, edge.childPin) : edgeOf(child, m)
+    const control = sub(scale(m, 2), scale(add(start, end), 0.5))
+    return cubicCurve(start, lerp(start, control, 2 / 3), lerp(end, control, 2 / 3), end)
+  }
+
+  const sides = facingSides(parent, child)
+  const turned = parent.rotation || child.rotation ? { a: turnedSide(parent, child), b: turnedSide(child, parent) } : null
+  if (turned) sides.axis = Math.abs(turned.a.normal.y) >= Math.abs(turned.a.normal.x) ? 'y' : 'x'
+
+  const start = edge.parentPin ? pinPoint(parent, edge.parentPin) : (turned?.a.point ?? sides.start)
+  const end = edge.childPin ? pinPoint(child, edge.childPin) : (turned?.b.point ?? sides.end)
+
+  if (turned && edge.kind === 'curved') {
+    const k = Math.max(24, length(sub(end, start)) * 0.4)
+    return cubicCurve(start, add(start, scale(turned.a.normal, k)), add(end, scale(turned.b.normal, k)), end)
+  }
+
+  if (edge.kind === 'straight') {
+    return cubicCurve(start, lerp(start, end, 1 / 3), lerp(start, end, 2 / 3), end)
+  }
+
+  if (edge.kind === 'elbow') {
+    const corner1 = sides.axis === 'y' ? { x: start.x, y: (start.y + end.y) / 2 } : { x: (start.x + end.x) / 2, y: start.y }
+    const corner2 = sides.axis === 'y' ? { x: end.x, y: corner1.y } : { x: corner1.x, y: end.y }
+    return { start, end, pointAt: polylineSampler([start, corner1, corner2, end]) }
+  }
+
+  if (organic) {
+    const grow = sides.axis === 'y' ? { x: 0, y: Math.sign(end.y - start.y || 1) } : { x: Math.sign(end.x - start.x || 1), y: 0 }
+    const chord = unit(sub(end, start), grow)
+    const k = length(sub(end, start)) * 0.42
+    const leave = unit(add(scale(grow, 0.62), scale(chord, 0.38)), grow)
+    const arrive = unit(add(scale(grow, 0.3), scale(chord, 0.7)), grow)
+    return cubicCurve(start, add(start, scale(leave, k)), sub(end, scale(arrive, k)), end)
+  }
+
+  if (sides.axis === 'y') {
+    const k = Math.max(24, Math.abs(end.y - start.y) / 2) * Math.sign(end.y - start.y || 1)
+    return cubicCurve(start, { x: start.x, y: start.y + k }, { x: end.x, y: end.y - k }, end)
+  }
+  const k = Math.max(24, Math.abs(end.x - start.x) / 2) * Math.sign(end.x - start.x || 1)
+  return cubicCurve(start, { x: start.x + k, y: start.y }, { x: end.x - k, y: end.y }, end)
+}
+
+// Precomputed cubic Bernstein & taper weights for the default 20-sample branchShape.
+const BRANCH_TABLE_20 = (() => {
+  const n = 21
+  const b0 = new Float64Array(n)
+  const b1 = new Float64Array(n)
+  const b2 = new Float64Array(n)
+  const b3 = new Float64Array(n)
+  const d0 = new Float64Array(n)
+  const d1 = new Float64Array(n)
+  const d2 = new Float64Array(n)
+  const taper = new Float64Array(n)
+  for (let i = 0; i < n; i++) {
+    const t = i / 20
+    const m = 1 - t
+    const m2 = m * m
+    const t2 = t * t
+    b0[i] = m2 * m
+    b1[i] = 3 * m2 * t
+    b2[i] = 3 * m * t2
+    b3[i] = t2 * t
+    d0[i] = m2
+    d1[i] = 2 * m * t
+    d2[i] = t2
+    taper[i] = t ** 0.75
+  }
+  return { b0, b1, b2, b3, d0, d1, d2, taper }
+})()
+
+/**
  * The outline of a branch along an edge: wide at the parent end, narrow at the child end.
  * The two ends go a short distance into the nodes, so that no gap shows at the border.
  */
 export function branchShape(path: EdgePath, startWidth: number, endWidth: number, samples = 20): string {
-  const left: Point[] = []
-  const right: Point[] = []
+  const total = (samples + 1) * 2
+  const parts = new Array<string>(total)
   const overlap = 5
+  const dw = endWidth - startWidth
+  const ctrl = cubicControlMap.get(path)
+  if (ctrl) {
+    const [p0, p1, p2, p3] = ctrl
+    const p0x = p0.x, p0y = p0.y
+    const p1x = p1.x, p1y = p1.y
+    const p2x = p2.x, p2y = p2.y
+    const p3x = p3.x, p3y = p3.y
+    const d0x = p1x - p0x, d0y = p1y - p0y
+    const d1x = p2x - p1x, d1y = p2y - p1y
+    const d2x = p3x - p2x, d2y = p3y - p2y
+    const useTable = samples === 20
+    const tbl = BRANCH_TABLE_20
+    for (let i = 0; i <= samples; i++) {
+      let ax: number
+      let ay: number
+      let tdx: number
+      let tdy: number
+      let taperVal: number
+      if (useTable) {
+        ax = tbl.b0[i] * p0x + tbl.b1[i] * p1x + tbl.b2[i] * p2x + tbl.b3[i] * p3x
+        ay = tbl.b0[i] * p0y + tbl.b1[i] * p1y + tbl.b2[i] * p2y + tbl.b3[i] * p3y
+        tdx = tbl.d0[i] * d0x + tbl.d1[i] * d1x + tbl.d2[i] * d2x
+        tdy = tbl.d0[i] * d0y + tbl.d1[i] * d1y + tbl.d2[i] * d2y
+        taperVal = tbl.taper[i]
+      } else {
+        const t = i / samples
+        const m = 1 - t
+        const m2 = m * m
+        const t2 = t * t
+        ax = m2 * m * p0x + 3 * m2 * t * p1x + 3 * m * t2 * p2x + t2 * t * p3x
+        ay = m2 * m * p0y + 3 * m2 * t * p1y + 3 * m * t2 * p2y + t2 * t * p3y
+        tdx = m2 * d0x + 2 * m * t * d1x + t2 * d2x
+        tdy = m2 * d0y + 2 * m * t * d1y + t2 * d2y
+        taperVal = t ** 0.75
+      }
+      let len = Math.hypot(tdx, tdy)
+      if (len < 1e-9) {
+        tdx = p3x - p0x
+        tdy = p3y - p0y
+        len = Math.hypot(tdx, tdy)
+      }
+      const tx = len < 1e-9 ? 0 : tdx / len
+      const ty = len < 1e-9 ? 1 : tdy / len
+      const half = (startWidth + dw * taperVal) * 0.5
+      if (i === 0) {
+        ax -= tx * overlap
+        ay -= ty * overlap
+      } else if (i === samples) {
+        ax += tx * overlap
+        ay += ty * overlap
+      }
+      const ox = -ty * half
+      const oy = tx * half
+      parts[i] = `${i === 0 ? 'M' : 'L'} ${f(ax + ox)} ${f(ay + oy)}`
+      parts[total - 1 - i] = `L ${f(ax - ox)} ${f(ay - oy)}`
+    }
+    return parts.join(' ') + ' Z'
+  }
   for (let i = 0; i <= samples; i++) {
     const t = i / samples
     const p = path.pointAt(t)
-    const ahead = path.pointAt(Math.min(1, t + 0.01))
-    const behind = path.pointAt(Math.max(0, t - 0.01))
-    const tangent = unit(sub(ahead, behind), { x: 0, y: 1 })
-    const normal = { x: -tangent.y, y: tangent.x }
+    const ahead = path.pointAt(t + 0.01 < 1 ? t + 0.01 : 1)
+    const behind = path.pointAt(t - 0.01 > 0 ? t - 0.01 : 0)
+    const tdx = ahead.x - behind.x
+    const tdy = ahead.y - behind.y
+    const len = Math.hypot(tdx, tdy)
+    const tx = len < 1e-9 ? 0 : tdx / len
+    const ty = len < 1e-9 ? 1 : tdy / len
+    const nx = -ty
+    const ny = tx
     // The branch gets narrow faster near the parent, as wood does at a fork.
-    const half = (startWidth + (endWidth - startWidth) * t ** 0.75) / 2
-    let at = p
-    if (i === 0) at = sub(p, scale(tangent, overlap))
-    if (i === samples) at = add(p, scale(tangent, overlap))
-    left.push(add(at, scale(normal, half)))
-    right.push(sub(at, scale(normal, half)))
+    const half = (startWidth + dw * t ** 0.75) * 0.5
+    let ax = p.x
+    let ay = p.y
+    if (i === 0) {
+      ax -= tx * overlap
+      ay -= ty * overlap
+    } else if (i === samples) {
+      ax += tx * overlap
+      ay += ty * overlap
+    }
+    const ox = nx * half
+    const oy = ny * half
+    parts[i] = `${i === 0 ? 'M' : 'L'} ${f(ax + ox)} ${f(ay + oy)}`
+    parts[total - 1 - i] = `L ${f(ax - ox)} ${f(ay - oy)}`
   }
-  const points = [...left, ...right.reverse()]
-  return points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${f(p.x)} ${f(p.y)}`).join(' ') + ' Z'
+  return parts.join(' ') + ' Z'
 }
 
 /** The three corners of an arrowhead at `tip`. `out` points away from the edge. */
@@ -309,26 +499,40 @@ export function arrowhead(tip: Point, out: Point, size: number): string {
 
 /** True if the areas that two boxes cover on the canvas overlap. A turned box covers its level bounding box. */
 export function boxesOverlap(p: Box, q: Box, gap = 0): boolean {
-  const a = shownBox(p)
-  const b = shownBox(q)
+  const a = p.rotation ? shownBox(p) : p
+  const b = q.rotation ? shownBox(q) : q
   return a.x < b.x + b.w + gap && b.x < a.x + a.w + gap && a.y < b.y + b.h + gap && b.y < a.y + a.h + gap
 }
 
 /** The level box around a box that has a rotation: the area that the box covers on the canvas. */
 export function shownBox(b: Box): Box {
   if (!b.rotation) return b
-  const c = center(b)
-  const halfW = halfExtent(b, { x: 1, y: 0 })
-  const halfH = halfExtent(b, { x: 0, y: 1 })
-  return { x: c.x - halfW, y: c.y - halfH, w: halfW * 2, h: halfH * 2 }
+  const a = (b.rotation * Math.PI) / 180
+  const cos = Math.abs(Math.cos(a))
+  const sin = Math.abs(Math.sin(a))
+  const halfW = (b.w * cos + b.h * sin) * 0.5
+  const halfH = (b.w * sin + b.h * cos) * 0.5
+  const cx = b.x + b.w * 0.5
+  const cy = b.y + b.h * 0.5
+  return { x: cx - halfW, y: cy - halfH, w: halfW * 2, h: halfH * 2 }
 }
 
 export function boundsOf(boxes: Box[]): Box | null {
-  if (boxes.length === 0) return null
-  const shown = boxes.map(shownBox)
-  const x0 = Math.min(...shown.map((b) => b.x))
-  const y0 = Math.min(...shown.map((b) => b.y))
-  const x1 = Math.max(...shown.map((b) => b.x + b.w))
-  const y1 = Math.max(...shown.map((b) => b.y + b.h))
+  const n = boxes.length
+  if (n === 0) return null
+  let x0 = Infinity
+  let y0 = Infinity
+  let x1 = -Infinity
+  let y1 = -Infinity
+  for (let i = 0; i < n; i++) {
+    const raw = boxes[i]
+    const b = raw.rotation ? shownBox(raw) : raw
+    if (b.x < x0) x0 = b.x
+    if (b.y < y0) y0 = b.y
+    const r = b.x + b.w
+    const bot = b.y + b.h
+    if (r > x1) x1 = r
+    if (bot > y1) y1 = bot
+  }
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }

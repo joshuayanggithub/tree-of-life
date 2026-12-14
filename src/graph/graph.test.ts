@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bendFromPoint, bendPoint, borderPoint, boundsOf, boxesOverlap, branchShape, center, edgePath } from './geometry'
+import { bendFromPoint, bendPoint, borderPoint, boundsOf, boxesOverlap, branchShape, center, edgeCurve, edgePath } from './geometry'
 import { applyPositions, growTree, placeCards, routeEdges, tidy } from './layout'
 import type { Box, GoalDocument, GoalEdge } from './model'
 import { ancestors, branchOf, descendants, focusOf, levelsOf, leafLoads, leaves, mainEdges, problemsOf, roleOf, roots, wouldCreateCycle } from './rules'
@@ -292,6 +292,27 @@ describe('edge geometry', () => {
     // The bend point is at the same fraction of the line, thus its offset is twice as large.
     expect(after.x - c0.x).toBeCloseTo((before.x - c0.x) * 2)
     expect(after.y - c0.y).toBeCloseTo((before.y - c0.y) * 2)
+  })
+
+  it('edgeCurve matches edgePath endpoints and samples across kinds', () => {
+    const cases: Pick<GoalEdge, 'kind' | 'bend'>[] = [
+      { kind: 'curved', bend: null },
+      { kind: 'straight', bend: null },
+      { kind: 'elbow', bend: null },
+      { kind: 'curved', bend: { along: 0.5, perp: 0.25 } },
+    ]
+    for (const c of cases) {
+      for (const organic of [false, true]) {
+        const full = edgePath(c, parent, child, organic)
+        const fast = edgeCurve(c, parent, child, organic)
+        expect(fast.start).toEqual(full.start)
+        expect(fast.end).toEqual(full.end)
+        for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+          expect(fast.pointAt(t).x).toBeCloseTo(full.pointAt(t).x, 6)
+          expect(fast.pointAt(t).y).toBeCloseTo(full.pointAt(t).y, 6)
+        }
+      }
+    }
   })
 })
 

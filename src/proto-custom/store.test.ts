@@ -3,7 +3,7 @@ import { shownBox } from '../graph/geometry'
 import { applyPositions, growTree, tidy } from '../graph/layout'
 import type { GoalDocument } from '../graph/model'
 import { sampleDocument } from '../graph/sample'
-import { grownTo, NODE_PAD, scaleNode, turnNode, upgrade } from './store'
+import { grownTo, measureNodes, NODE_PAD, scaleNode, select, turnNode, upgrade, useStore, withGroups } from './store'
 
 describe('old data with turned text', () => {
   it('becomes a turned box with the width of the text and the same centre', () => {
@@ -112,5 +112,51 @@ describe('layouts with turned and scaled nodes', () => {
     const laid = applyPositions(doc, tidy(doc)).nodes.impact
     expect(laid.w).toBe(doc.nodes.impact.w)
     expect(laid.rotation).toBe(90)
+  })
+})
+
+describe('store batching and stability', () => {
+  it('batches multiple node height measurements in one store update', () => {
+    const doc = sampleDocument()
+    useStore.setState({ doc })
+    let updates = 0
+    const unsub = useStore.subscribe(() => {
+      updates++
+    })
+    try {
+      measureNodes([
+        ['world', 96],
+        ['hunger', 84],
+      ])
+    } finally {
+      unsub()
+    }
+    expect(updates).toBe(1)
+    expect(useStore.getState().doc.nodes.world.h).toBe(96)
+    expect(useStore.getState().doc.nodes.hunger.h).toBe(84)
+  })
+
+  it('keeps the same selection reference when the ids do not change', () => {
+    select(['world', 'hunger'])
+    const first = useStore.getState().selection
+    select(['world', 'hunger'])
+    expect(useStore.getState().selection).toBe(first)
+    select([])
+  })
+
+  it('expands grouped items without scanning when ungrouped', () => {
+    const doc = sampleDocument()
+    const ids = ['world']
+    expect(withGroups(doc, ids, null)).toBe(ids)
+    const grouped: GoalDocument = {
+      ...doc,
+      nodes: {
+        ...doc.nodes,
+        world: { ...doc.nodes.world, groupId: 'g1' },
+        hunger: { ...doc.nodes.hunger, groupId: 'g1' },
+      },
+    }
+    expect(withGroups(grouped, ['world'], null).sort()).toEqual(['hunger', 'world'])
+    expect(withGroups(grouped, ['world'], 'g1')).toEqual(['world'])
   })
 })

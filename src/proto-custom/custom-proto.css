@@ -358,6 +358,7 @@
   position: absolute;
   inset: 0;
   overflow: hidden;
+  contain: layout style paint;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -395,6 +396,8 @@
 /* Nodes */
 .cp-node {
   position: absolute;
+  left: 0;
+  top: 0;
   padding: 12px 14px;
   border: 1.5px solid;
   border-radius: 12px;
@@ -770,7 +773,7 @@
   transition: stroke-opacity 0.1s;
 }
 
-.cp-mode-idle .cp-edge:has(.cp-edge-hit:hover) .cp-edge-hover {
+.cp-mode-idle .cp-edge-hit:hover ~ .cp-edge-hover {
   stroke-opacity: 0.16;
 }
 
@@ -783,6 +786,8 @@
 
 .cp-bend {
   position: absolute;
+  left: 0;
+  top: 0;
   /* Below the text cards: a pointer-down in a card always moves the card. */
   z-index: 99999;
   width: 14px;
@@ -801,8 +806,9 @@
 /* Edge text cards */
 .cp-card {
   position: absolute;
+  left: 0;
+  top: 0;
   z-index: 100000;
-  transform: translate(-50%, -50%);
   padding: 6px 9px;
   border: 1px solid #c9cfc4;
   border-radius: 8px;
@@ -1377,6 +1383,8 @@
 
 .cp-trunk-at {
   position: absolute;
+  left: 0;
+  top: 0;
   width: 0;
   height: 0;
   pointer-events: none;
@@ -1685,7 +1693,7 @@
 .cp-edge,
 .cp-card,
 .cp-trunk-at,
-.cp-foliage [data-of] {
+.cp-foliage g[data-of] {
   transition: opacity 0.16s ease-out;
 }
 
@@ -1976,7 +1984,10 @@
 }
 
 .cp-tool-hand.cp-mode-pan,
-.cp-tool-hand.cp-mode-pan * {
+.cp-tool-hand.cp-mode-pan .cp-node,
+.cp-tool-hand.cp-mode-pan .cp-card,
+.cp-tool-hand.cp-mode-pan .cp-edge-hit,
+.cp-tool-hand.cp-mode-pan .cp-check {
   cursor: grabbing;
 }
 

@@ -1,7 +1,8 @@
 // The Tidy layout. A layered layout (dagre) is necessary because a node can have many parents.
 
 import dagre from '@dagrejs/dagre'
-import { boundsOf, boxesOverlap, edgePath, shownBox } from './geometry'
+import { boundsOf, edgeCurve, edgePath, shownBox } from './geometry'
+import type { EdgeCurve } from './geometry'
 import type { Box, GoalDocument, GoalEdge, Id, Point } from './model'
 import { leafLoads, mainEdges } from './rules'
 
@@ -72,43 +73,114 @@ export function tidy(input: GoalDocument, options: TidyOptions = {}): Record<Id,
  */
 function keepOrder(ids: Id[], raw: Record<Id, Point>, doc: GoalDocument) {
   const inSet = new Set(ids)
-  const mid = (id: Id) => raw[id].x + doc.nodes[id].w / 2
+  const mid = (id: Id) => raw[id].x + doc.nodes[id].w * 0.5
   const levels = new Map<number, Id[]>()
-  for (const id of ids) {
-    const y = Math.round(raw[id].y + doc.nodes[id].h / 2)
-    levels.set(y, [...(levels.get(y) ?? []), id])
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i]
+    const y = Math.round(raw[id].y + doc.nodes[id].h * 0.5)
+    let list = levels.get(y)
+    if (!list) levels.set(y, (list = []))
+    list.push(id)
   }
   const levelOf = new Map<Id, number>()
-  for (const [y, members] of levels) for (const id of members) levelOf.set(id, y)
-  const links = Object.values(doc.edges).filter((e) => inSet.has(e.parent) && inSet.has(e.child))
-  const crossings = () => {
+  for (const [y, members] of levels) {
+    for (let i = 0; i < members.length; i++) levelOf.set(members[i], y)
+  }
+  const links: GoalEdge[] = []
+  const buckets = new Map<string, GoalEdge[]>()
+  const bucketsByLevel = new Map<number, GoalEdge[][]>()
+  const linksByLevel = new Map<number, GoalEdge[]>()
+  let totalSpread = 0
+  for (const key in doc.edges) {
+    const e = doc.edges[key]
+    if (!inSet.has(e.parent) || !inSet.has(e.child)) continue
+    links.push(e)
+    totalSpread += Math.abs(mid(e.parent) - mid(e.child))
+    const ep = levelOf.get(e.parent)!
+    const ec = levelOf.get(e.child)!
+    const bKey = `${ep}:${ec}`
+    let bucket = buckets.get(bKey)
+    if (!bucket) {
+      bucket = []
+      buckets.set(bKey, bucket)
+      let bp = bucketsByLevel.get(ep)
+      if (!bp) bucketsByLevel.set(ep, (bp = []))
+      bp.push(bucket)
+      if (ec !== ep) {
+        let bc = bucketsByLevel.get(ec)
+        if (!bc) bucketsByLevel.set(ec, (bc = []))
+        bc.push(bucket)
+      }
+    }
+    bucket.push(e)
+    let lp = linksByLevel.get(ep)
+    if (!lp) linksByLevel.set(ep, (lp = []))
+    lp.push(e)
+    if (ec !== ep) {
+      let lc = linksByLevel.get(ec)
+      if (!lc) linksByLevel.set(ec, (lc = []))
+      lc.push(e)
+    }
+  }
+  const crossingsIn = (relevant: GoalEdge[][] | undefined) => {
+    if (!relevant) return 0
     let count = 0
-    for (let i = 0; i < links.length; i++) {
-      for (let j = i + 1; j < links.length; j++) {
-        const [e, f] = [links[i], links[j]]
-        if (e.parent === f.parent || e.child === f.child || e.parent === f.child || e.child === f.parent) continue
-        const [ep, ec, fp, fc] = [e.parent, e.child, f.parent, f.child].map((id) => levelOf.get(id))
-        if (ep !== fp || ec !== fc) continue
-        if ((mid(e.parent) - mid(f.parent)) * (mid(e.child) - mid(f.child)) < 0) count++
+    for (let b = 0; b < relevant.length; b++) {
+      const list = relevant[b]
+      const len = list.length
+      for (let i = 0; i < len; i++) {
+        const e = list[i]
+        const emp = mid(e.parent)
+        const emc = mid(e.child)
+        for (let j = i + 1; j < len; j++) {
+          const f = list[j]
+          if (e.parent === f.parent || e.child === f.child || e.parent === f.child || e.child === f.parent) continue
+          if ((emp - mid(f.parent)) * (emc - mid(f.child)) < 0) count++
+        }
       }
     }
     return count
   }
-  // The total sideways length of the edges. A new order must not make the edges much longer.
-  const spread = () => links.reduce((sum, e) => sum + Math.abs(mid(e.parent) - mid(e.child)), 0)
-  for (const members of [...levels.entries()].sort((a, b) => a[0] - b[0]).map(([, m]) => m)) {
+  const spreadIn = (relevant: GoalEdge[] | undefined) => {
+    if (!relevant) return 0
+    let sum = 0
+    for (let i = 0; i < relevant.length; i++) {
+      const e = relevant[i]
+      sum += Math.abs(mid(e.parent) - mid(e.child))
+    }
+    return sum
+  }
+  const sortedLevels = [...levels.entries()].sort((a, b) => a[0] - b[0])
+  for (let li = 0; li < sortedLevels.length; li++) {
+    const [y, members] = sortedLevels[li]
     if (members.length < 2) continue
     // Only nodes of one width can change places: then no node can overlap a different one.
-    if (new Set(members.map((id) => doc.nodes[id].w)).size > 1) continue
+    const w0 = doc.nodes[members[0]].w
+    let sameWidth = true
+    for (let i = 1; i < members.length; i++) {
+      if (doc.nodes[members[i]].w !== w0) {
+        sameWidth = false
+        break
+      }
+    }
+    if (!sameWidth) continue
     const slots = [...members].sort((a, b) => mid(a) - mid(b))
     const wanted = [...members].sort((a, b) => doc.nodes[a].x - doc.nodes[b].x)
     if (wanted.every((id, i) => id === slots[i])) continue
-    const before = crossings()
-    const length = spread()
+    const relBuckets = bucketsByLevel.get(y)
+    const relLinks = linksByLevel.get(y)
+    const before = crossingsIn(relBuckets)
+    const incBefore = spreadIn(relLinks)
     const saved = members.map((id) => raw[id].x)
     const xs = slots.map((id) => raw[id].x)
-    wanted.forEach((id, i) => (raw[id] = { ...raw[id], x: xs[i] }))
-    if (crossings() > before || spread() > length * 1.1 + 1) members.forEach((id, i) => (raw[id] = { ...raw[id], x: saved[i] }))
+    for (let i = 0; i < wanted.length; i++) raw[wanted[i]] = { x: xs[i], y: raw[wanted[i]].y }
+    const incAfter = spreadIn(relLinks)
+    const nextSpread = totalSpread - incBefore + incAfter
+    if (crossingsIn(relBuckets) > before || nextSpread > totalSpread * 1.1 + 1) {
+      for (let i = 0; i < members.length; i++) raw[members[i]] = { x: saved[i], y: raw[members[i]].y }
+    } else {
+      totalSpread = nextSpread
+    }
   }
 }
 
@@ -119,30 +191,57 @@ const radians = (degrees: number): number => (degrees * Math.PI) / 180
  * The box of `fixed` does not move.
  */
 function separate(ids: Id[], centres: Record<Id, Point>, doc: GoalDocument, fixed: Id, gapX = 30, gapY = 24) {
+  const n = ids.length
+  if (n < 2) return
+  const cx = new Float64Array(n)
+  const cy = new Float64Array(n)
+  const hw = new Float64Array(n)
+  const hh = new Float64Array(n)
+  let fixedIdx = -1
+  for (let i = 0; i < n; i++) {
+    const id = ids[i]
+    if (id === fixed) fixedIdx = i
+    const c = centres[id]
+    const node = doc.nodes[id]
+    cx[i] = c.x
+    cy[i] = c.y
+    hw[i] = node.w * 0.5
+    hh[i] = node.h * 0.5
+  }
   for (let round = 0; round < 500; round++) {
     let moved = false
-    for (let i = 0; i < ids.length; i++) {
-      for (let j = i + 1; j < ids.length; j++) {
-        const a = ids[i]
-        const b = ids[j]
-        const dx = centres[b].x - centres[a].x
-        const dy = centres[b].y - centres[a].y
-        const overX = (doc.nodes[a].w + doc.nodes[b].w) / 2 + gapX - Math.abs(dx)
-        const overY = (doc.nodes[a].h + doc.nodes[b].h) / 2 + gapY - Math.abs(dy)
-        if (overX <= 0 || overY <= 0) continue
+    for (let i = 0; i < n; i++) {
+      let cxi = cx[i]
+      let cyi = cy[i]
+      const hwi = hw[i] + gapX
+      const hhi = hh[i] + gapY
+      const iFixed = i === fixedIdx
+      for (let j = i + 1; j < n; j++) {
+        const dx = cx[j] - cxi
+        const overX = hwi + hw[j] - (dx < 0 ? -dx : dx)
+        if (overX <= 0) continue
+        const dy = cy[j] - cyi
+        const overY = hhi + hh[j] - (dy < 0 ? -dy : dy)
+        if (overY <= 0) continue
         moved = true
         // The shorter move has priority. A box is wide, thus a vertical move is usually shorter.
-        const alongX = overX < overY
-        const amount = (alongX ? overX : overY) + 1
-        const sign = (alongX ? dx : dy) >= 0 ? 1 : -1
-        const shareA = a === fixed ? 0 : b === fixed ? 1 : 0.5
-        const key = alongX ? 'x' : 'y'
-        centres[a] = { ...centres[a], [key]: centres[a][key] - sign * amount * shareA }
-        centres[b] = { ...centres[b], [key]: centres[b][key] + sign * amount * (1 - shareA) }
+        const shareA = iFixed ? 0 : j === fixedIdx ? 1 : 0.5
+        if (overX < overY) {
+          const step = (dx >= 0 ? 1 : -1) * (overX + 1)
+          cxi -= step * shareA
+          cx[j] += step * (1 - shareA)
+        } else {
+          const step = (dy >= 0 ? 1 : -1) * (overY + 1)
+          cyi -= step * shareA
+          cy[j] += step * (1 - shareA)
+        }
       }
+      cx[i] = cxi
+      cy[i] = cyi
     }
-    if (!moved) return
+    if (!moved) break
   }
+  for (let i = 0; i < n; i++) centres[ids[i]] = { x: cx[i], y: cy[i] }
 }
 
 /**
@@ -248,42 +347,95 @@ function fromShown(doc: GoalDocument, id: Id, x: number, y: number): Point {
  * A bend that you made by hand stays.
  */
 export function routeEdges(doc: GoalDocument, organic: boolean): GoalDocument {
-  const boxes = Object.values(doc.nodes).map((n) => ({ ...shownBox(n), id: n.id }))
+  const paddedBoxes: { id: Id; x0: number; y0: number; x1: number; y1: number }[] = []
+  for (const id in doc.nodes) {
+    const b = shownBox(doc.nodes[id])
+    paddedBoxes.push({ id, x0: b.x - 8, y0: b.y - 8, x1: b.x + b.w + 8, y1: b.y + b.h + 8 })
+  }
+  const boxCount = paddedBoxes.length
+  const sampleTs: number[] = []
+  for (let t = 0.03; t < 0.98; t += 0.02) sampleTs.push(t)
+  const sampleCount = sampleTs.length
+  const sx = new Float64Array(sampleCount)
+  const sy = new Float64Array(sampleCount)
+
   const edges = { ...doc.edges }
-  for (const edge of Object.values(doc.edges)) {
+  for (const edgeId in doc.edges) {
+    const edge = doc.edges[edgeId]
     const parent = doc.nodes[edge.parent]
     const child = doc.nodes[edge.child]
     if (!parent || !child || (edge.bend && !edge.bend.auto)) continue
-    const others = boxes.filter((b) => b.id !== edge.parent && b.id !== edge.child)
+    const pId = edge.parent
+    const cId = edge.child
+
     // The number of nodes that the edge goes through, with a small space around each node.
-    const crossings = (bend: GoalEdge['bend']) => {
-      const path = edgePath({ ...edge, bend }, parent, child, organic)
-      const hit = new Set<Id>()
-      for (let t = 0.03; t < 0.98; t += 0.02) {
-        const p = path.pointAt(t)
-        for (const b of others) if (p.x > b.x - 8 && p.x < b.x + b.w + 8 && p.y > b.y - 8 && p.y < b.y + b.h + 8) hit.add(b.id)
+    const crossings = (path: EdgeCurve, limit: number) => {
+      let minX = Infinity
+      let minY = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
+      for (let i = 0; i < sampleCount; i++) {
+        const p = path.pointAt(sampleTs[i])
+        sx[i] = p.x
+        sy[i] = p.y
+        if (p.x < minX) minX = p.x
+        if (p.x > maxX) maxX = p.x
+        if (p.y < minY) minY = p.y
+        if (p.y > maxY) maxY = p.y
       }
-      return hit.size
+      let hits = 0
+      for (let b = 0; b < boxCount; b++) {
+        const box = paddedBoxes[b]
+        if (box.id === pId || box.id === cId) continue
+        if (maxX <= box.x0 || minX >= box.x1 || maxY <= box.y0 || minY >= box.y1) continue
+        for (let i = 0; i < sampleCount; i++) {
+          const px = sx[i]
+          const py = sy[i]
+          if (px > box.x0 && px < box.x1 && py > box.y0 && py < box.y1) {
+            hits++
+            if (hits >= limit) return hits
+            break
+          }
+        }
+      }
+      return hits
     }
     // A curve that goes past an end and turns back makes a hook at that end. Such a bend is not used.
     // From the middle of a good curve, each step goes nearer to each end.
-    const hooks = (bend: { along: number; perp: number }) => {
-      const path = edgePath({ ...edge, bend }, parent, child, organic)
-      const away = (t: number, end: Point) => Math.hypot(path.pointAt(t).x - end.x, path.pointAt(t).y - end.y)
-      for (let t = 0.5; t < 0.96; t += 0.05) if (away(t + 0.05, path.end) > away(t, path.end) + 1) return true
-      for (let t = 0.5; t > 0.04; t -= 0.05) if (away(t - 0.05, path.start) > away(t, path.start) + 1) return true
+    const hooks = (path: EdgeCurve) => {
+      const end = path.end
+      const start = path.start
+      const midPt = path.pointAt(0.5)
+      let prev = Math.hypot(midPt.x - end.x, midPt.y - end.y)
+      for (let t = 0.5; t < 0.96; t += 0.05) {
+        const q = path.pointAt(t + 0.05)
+        const next = Math.hypot(q.x - end.x, q.y - end.y)
+        if (next > prev + 1) return true
+        prev = next
+      }
+      prev = Math.hypot(midPt.x - start.x, midPt.y - start.y)
+      for (let t = 0.5; t > 0.04; t -= 0.05) {
+        const q = path.pointAt(t - 0.05)
+        const next = Math.hypot(q.x - start.x, q.y - start.y)
+        if (next > prev + 1) return true
+        prev = next
+      }
       return false
     }
     let best: GoalEdge['bend'] = null
-    let least = crossings(null) * 1000
+    const basePath = edgeCurve({ kind: edge.kind, bend: null, parentPin: edge.parentPin, childPin: edge.childPin }, parent, child, organic)
+    let least = crossings(basePath, Infinity) * 1000
     // The smallest bend that is clear of the nodes is the best one.
     search: for (const perp of [0.08, 0.16, 0.24, 0.32, 0.4, 0.5, 0.6]) {
       for (const along of [0.5, 0.7, 0.3]) {
         for (const side of [1, -1]) {
           if (least < 1000) break search
           const bend = { along, perp: perp * side, auto: true }
-          if (hooks(bend)) continue
-          const cost = crossings(bend) * 1000 + perp * 100
+          const path = edgeCurve({ kind: edge.kind, bend, parentPin: edge.parentPin, childPin: edge.childPin }, parent, child, organic)
+          if (hooks(path)) continue
+          const maxHits = Math.ceil((least - perp * 100) / 1000)
+          const hitCount = crossings(path, maxHits)
+          const cost = hitCount * 1000 + perp * 100
           if (cost < least) {
             least = cost
             best = bend
@@ -301,55 +453,121 @@ export function routeEdges(doc: GoalDocument, organic: boolean): GoalDocument {
  * Use this after a layout that moves all nodes, because the old card positions do not apply.
  */
 export function placeCards(doc: GoalDocument, organic: boolean): GoalDocument {
-  const taken: Box[] = Object.values(doc.nodes)
+  const taken: { x: number; y: number; r: number; b: number }[] = []
+  for (const id in doc.nodes) {
+    const s = shownBox(doc.nodes[id])
+    taken.push({ x: s.x, y: s.y, r: s.x + s.w, b: s.y + s.h })
+  }
   const edges = { ...doc.edges }
   // Points along each edge. A reason must not cover a different edge: then it seems to be its reason.
-  const lines = new Map<Id, Point[]>()
-  for (const edge of Object.values(doc.edges)) {
+  interface EdgeSamples {
+    id: Id
+    path: ReturnType<typeof edgePath>
+    xs: Float64Array
+    ys: Float64Array
+    minX: number
+    minY: number
+    maxX: number
+    maxY: number
+  }
+  const sampleTs: number[] = []
+  for (let t = 0.04; t < 0.97; t += 0.03) sampleTs.push(t)
+  const sampleLen = sampleTs.length
+  const linesList: EdgeSamples[] = []
+  const pathById = new Map<Id, ReturnType<typeof edgePath>>()
+  for (const edgeId in doc.edges) {
+    const edge = doc.edges[edgeId]
     const parent = doc.nodes[edge.parent]
     const child = doc.nodes[edge.child]
     if (!parent || !child) continue
     const path = edgePath(edge, parent, child, organic)
-    const points: Point[] = []
-    for (let t = 0.04; t < 0.97; t += 0.03) points.push(path.pointAt(t))
-    lines.set(edge.id, points)
+    pathById.set(edge.id, path)
+    const xs = new Float64Array(sampleLen)
+    const ys = new Float64Array(sampleLen)
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (let i = 0; i < sampleLen; i++) {
+      const p = path.pointAt(sampleTs[i])
+      xs[i] = p.x
+      ys[i] = p.y
+      if (p.x < minX) minX = p.x
+      if (p.x > maxX) maxX = p.x
+      if (p.y < minY) minY = p.y
+      if (p.y > maxY) maxY = p.y
+    }
+    linesList.push({ id: edge.id, path, xs, ys, minX, minY, maxX, maxY })
   }
-  const onOtherEdge = (box: Box, own: Id) => {
-    for (const [id, points] of lines) {
-      if (id === own) continue
-      for (const p of points) if (p.x > box.x - 4 && p.x < box.x + box.w + 4 && p.y > box.y - 4 && p.y < box.y + box.h + 4) return true
+  const onOtherEdge = (x0: number, y0: number, x1: number, y1: number, own: Id) => {
+    const bx0 = x0 - 4
+    const by0 = y0 - 4
+    const bx1 = x1 + 4
+    const by1 = y1 + 4
+    for (let i = 0; i < linesList.length; i++) {
+      const line = linesList[i]
+      if (line.id === own) continue
+      if (line.maxX <= bx0 || line.minX >= bx1 || line.maxY <= by0 || line.minY >= by1) continue
+      const xs = line.xs
+      const ys = line.ys
+      for (let j = 0; j < sampleLen; j++) {
+        const px = xs[j]
+        const py = ys[j]
+        if (px > bx0 && px < bx1 && py > by0 && py < by1) return true
+      }
     }
     return false
   }
-  for (const edge of Object.values(doc.edges).sort((a, b) => (a.id < b.id ? -1 : 1))) {
-    const parent = doc.nodes[edge.parent]
-    const child = doc.nodes[edge.child]
-    if (!edge.card || !parent || !child) continue
-    const path = edgePath(edge, parent, child, organic)
+  const overlapsTaken = (x0: number, y0: number, x1: number, y1: number) => {
+    const gx0 = x0 - 6
+    const gy0 = y0 - 6
+    const gx1 = x1 + 6
+    const gy1 = y1 + 6
+    for (let i = 0; i < taken.length; i++) {
+      const o = taken[i]
+      if (o.x < gx1 && gx0 < o.r && o.y < gy1 && gy0 < o.b) return true
+    }
+    return false
+  }
+  const cardTs = [0.62, 0.5, 0.72, 0.4, 0.82, 0.3, 0.2, 0.9]
+  const near: [number, number][] = [[0, 0], [0, -46], [0, 46], [-100, 0], [100, 0], [0, -84], [0, 84], [-110, -46], [110, -46], [-110, 46], [110, 46], [-190, 0], [190, 0]]
+  const sortedEdges = Object.values(doc.edges).sort((a, b) => (a.id < b.id ? -1 : 1))
+  for (let ei = 0; ei < sortedEdges.length; ei++) {
+    const edge = sortedEdges[ei]
+    if (!edge.card) continue
+    const path = pathById.get(edge.id)
+    if (!path) continue
+    const w = edge.card.w
+    const halfW = w * 0.5
     const height = 48
+    const halfH = 24
+    const basePts = cardTs.map((t) => path.pointAt(t))
     let best: Box | null = null
     let fallback: Box | null = null
     // First on the edge. If no part of the edge is free, then adjacent to it: above, below, left or right.
-    const near: [number, number][] = [[0, 0], [0, -46], [0, 46], [-100, 0], [100, 0], [0, -84], [0, 84], [-110, -46], [110, -46], [-110, 46], [110, 46], [-190, 0], [190, 0]]
-    search: for (const [shift, lift] of near) {
-      for (const t of [0.62, 0.5, 0.72, 0.4, 0.82, 0.3, 0.2, 0.9]) {
-        const p = path.pointAt(t)
-        const box = { x: p.x + shift - edge.card.w / 2, y: p.y + lift - height / 2, w: edge.card.w, h: height }
-        if (taken.every((other) => !boxesOverlap(box, other, 6))) {
+    search: for (let ni = 0; ni < near.length; ni++) {
+      const [shift, lift] = near[ni]
+      for (let ti = 0; ti < basePts.length; ti++) {
+        const p = basePts[ti]
+        const x0 = p.x + shift - halfW
+        const y0 = p.y + lift - halfH
+        const x1 = x0 + w
+        const y1 = y0 + height
+        if (!overlapsTaken(x0, y0, x1, y1)) {
           // The best place is also clear of the other edges. If there is no such place,
           // the first place that is clear of the nodes and the other reasons is used.
-          if (!onOtherEdge(box, edge.id)) {
-            best = box
+          if (!onOtherEdge(x0, y0, x1, y1, edge.id)) {
+            best = { x: x0, y: y0, w, h: height }
             break search
           }
-          fallback ??= box
+          fallback ??= { x: x0, y: y0, w, h: height }
         }
       }
     }
-    const box = best ?? fallback ?? { x: path.anchor.x - edge.card.w / 2, y: path.anchor.y - height / 2, w: edge.card.w, h: height }
-    taken.push(box)
-    const dx = Math.round(box.x + box.w / 2 - path.anchor.x)
-    const dy = Math.round(box.y + box.h / 2 - path.anchor.y)
+    const box = best ?? fallback ?? { x: path.anchor.x - halfW, y: path.anchor.y - halfH, w, h: height }
+    taken.push({ x: box.x, y: box.y, r: box.x + box.w, b: box.y + box.h })
+    const dx = Math.round(box.x + halfW - path.anchor.x)
+    const dy = Math.round(box.y + halfH - path.anchor.y)
     edges[edge.id] = { ...edge, card: { ...edge.card, dx, dy } }
   }
   return { ...doc, edges }

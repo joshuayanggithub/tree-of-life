@@ -23,19 +23,29 @@ export function edgeList(g: Graph): GoalEdge[] {
 }
 
 export function childrenOf(g: Graph, id: Id): Id[] {
-  return edgeList(g)
-    .filter((e) => e.parent === id)
-    .map((e) => e.child)
+  const out: Id[] = []
+  for (const key in g.edges) {
+    const e = g.edges[key]
+    if (e.parent === id) out.push(e.child)
+  }
+  return out
 }
 
 export function parentsOf(g: Graph, id: Id): Id[] {
-  return edgeList(g)
-    .filter((e) => e.child === id)
-    .map((e) => e.parent)
+  const out: Id[] = []
+  for (const key in g.edges) {
+    const e = g.edges[key]
+    if (e.child === id) out.push(e.parent)
+  }
+  return out
 }
 
 export function findEdge(g: Graph, parent: Id, child: Id): GoalEdge | undefined {
-  return edgeList(g).find((e) => e.parent === parent && e.child === child)
+  for (const key in g.edges) {
+    const e = g.edges[key]
+    if (e.parent === parent && e.child === child) return e
+  }
+  return undefined
 }
 
 export interface CyclePath {
@@ -57,26 +67,32 @@ export function wouldCreateCycle(g: Graph, parent: Id, child: Id): CyclePath | n
   const seen = new Set<Id>([child])
   const queue: Id[] = [child]
   const outgoing = new Map<Id, GoalEdge[]>()
-  for (const e of edgeList(g)) {
+  for (const key in g.edges) {
+    const e = g.edges[key]
     const list = outgoing.get(e.parent)
     if (list) list.push(e)
     else outgoing.set(e.parent, [e])
   }
-  while (queue.length > 0) {
-    const current = queue.shift() as Id
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head]
     if (current === parent) {
       const nodes: Id[] = [parent]
       const edges: Id[] = []
       let at = parent
       while (at !== child) {
         const edge = cameFrom.get(at) as GoalEdge
-        edges.unshift(edge.id)
-        nodes.unshift(edge.parent)
+        edges.push(edge.id)
+        nodes.push(edge.parent)
         at = edge.parent
       }
+      nodes.reverse()
+      edges.reverse()
       return { nodes, edges }
     }
-    for (const e of outgoing.get(current) ?? []) {
+    const nextEdges = outgoing.get(current)
+    if (!nextEdges) continue
+    for (let i = 0; i < nextEdges.length; i++) {
+      const e = nextEdges[i]
       if (seen.has(e.child)) continue
       seen.add(e.child)
       cameFrom.set(e.child, e)
@@ -87,48 +103,83 @@ export function wouldCreateCycle(g: Graph, parent: Id, child: Id): CyclePath | n
 }
 
 export function hasCycle(g: Graph): boolean {
+  const outgoing = new Map<Id, Id[]>()
+  for (const key in g.edges) {
+    const e = g.edges[key]
+    const list = outgoing.get(e.parent)
+    if (list) list.push(e.child)
+    else outgoing.set(e.parent, [e.child])
+  }
   const state = new Map<Id, 1 | 2>()
   const visit = (id: Id): boolean => {
-    if (state.get(id) === 1) return true
-    if (state.get(id) === 2) return false
+    const st = state.get(id)
+    if (st === 1) return true
+    if (st === 2) return false
     state.set(id, 1)
-    for (const c of childrenOf(g, id)) if (visit(c)) return true
+    const kids = outgoing.get(id)
+    if (kids) {
+      for (let i = 0; i < kids.length; i++) if (visit(kids[i])) return true
+    }
     state.set(id, 2)
     return false
   }
-  return Object.keys(g.nodes).some((id) => visit(id))
+  for (const id in g.nodes) if (visit(id)) return true
+  return false
 }
 
 export function roots(g: Graph): Id[] {
-  const withParent = new Set(edgeList(g).map((e) => e.child))
-  return Object.keys(g.nodes).filter((id) => !withParent.has(id))
+  const withParent = new Set<Id>()
+  for (const key in g.edges) withParent.add(g.edges[key].child)
+  const out: Id[] = []
+  for (const id in g.nodes) if (!withParent.has(id)) out.push(id)
+  return out
 }
 
 export function leaves(g: Graph): Id[] {
-  const withChild = new Set(edgeList(g).map((e) => e.parent))
-  return Object.keys(g.nodes).filter((id) => !withChild.has(id))
+  const withChild = new Set<Id>()
+  for (const key in g.edges) withChild.add(g.edges[key].parent)
+  const out: Id[] = []
+  for (const id in g.nodes) if (!withChild.has(id)) out.push(id)
+  return out
 }
 
-function reach(g: Graph, start: Id, next: (id: Id) => Id[]): Id[] {
+function reachMap(adj: Map<Id, Id[]>, start: Id): Id[] {
+  const initial = adj.get(start)
+  if (!initial || initial.length === 0) return []
   const seen = new Set<Id>()
-  const stack = [...next(start)]
+  const stack = [...initial]
   while (stack.length > 0) {
     const id = stack.pop() as Id
     if (seen.has(id)) continue
     seen.add(id)
-    stack.push(...next(id))
+    const more = adj.get(id)
+    if (more) for (let i = 0; i < more.length; i++) stack.push(more[i])
   }
   return [...seen]
 }
 
 /** All items below a node. */
 export function descendants(g: Graph, id: Id): Id[] {
-  return reach(g, id, (n) => childrenOf(g, n))
+  const outgoing = new Map<Id, Id[]>()
+  for (const key in g.edges) {
+    const e = g.edges[key]
+    const list = outgoing.get(e.parent)
+    if (list) list.push(e.child)
+    else outgoing.set(e.parent, [e.child])
+  }
+  return reachMap(outgoing, id)
 }
 
 /** All items above a node. */
 export function ancestors(g: Graph, id: Id): Id[] {
-  return reach(g, id, (n) => parentsOf(g, n))
+  const incoming = new Map<Id, Id[]>()
+  for (const key in g.edges) {
+    const e = g.edges[key]
+    const list = incoming.get(e.child)
+    if (list) list.push(e.parent)
+    else incoming.set(e.child, [e.parent])
+  }
+  return reachMap(incoming, id)
 }
 
 /** A node and all items below it. */
@@ -143,11 +194,14 @@ export function branchOf(g: Graph, id: Id): Id[] {
  */
 export function mainEdges(g: Graph): Set<Id> {
   const chosen = new Map<Id, EdgeLike>()
-  for (const e of edgeList(g)) {
+  for (const key in g.edges) {
+    const e = g.edges[key]
     const current = chosen.get(e.child)
     if (!current || (e.main && !current.main)) chosen.set(e.child, e)
   }
-  return new Set([...chosen.values()].map((e) => e.id))
+  const out = new Set<Id>()
+  for (const e of chosen.values()) out.add(e.id)
+  return out
 }
 
 /**
@@ -156,7 +210,8 @@ export function mainEdges(g: Graph): Set<Id> {
  */
 export function leafLoads(g: Graph, main: Set<Id> = mainEdges(g)): Record<Id, number> {
   const below = new Map<Id, Id[]>()
-  for (const e of edgeList(g)) {
+  for (const key in g.edges) {
+    const e = g.edges[key]
     if (!main.has(e.id)) continue
     const list = below.get(e.parent)
     if (list) list.push(e.child)
@@ -164,12 +219,15 @@ export function leafLoads(g: Graph, main: Set<Id> = mainEdges(g)): Record<Id, nu
   }
   const loads: Record<Id, number> = {}
   const visit = (id: Id): number => {
-    if (loads[id] !== undefined) return loads[id]
-    const children = below.get(id) ?? []
-    loads[id] = children.length === 0 ? 1 : children.reduce((sum, c) => sum + visit(c), 0)
-    return loads[id]
+    const known = loads[id]
+    if (known !== undefined) return known
+    const children = below.get(id)
+    if (!children || children.length === 0) return (loads[id] = 1)
+    let sum = 0
+    for (let i = 0; i < children.length; i++) sum += visit(children[i])
+    return (loads[id] = sum)
   }
-  for (const id of Object.keys(g.nodes)) visit(id)
+  for (const id in g.nodes) visit(id)
   return loads
 }
 
@@ -177,20 +235,28 @@ export type Role = 'root' | 'middle' | 'leaf'
 
 /** A node with no parent is a root. A node with a parent and no child is a leaf. */
 export function roleOf(g: Graph, id: Id): Role {
-  if (parentsOf(g, id).length === 0) return 'root'
-  if (childrenOf(g, id).length === 0) return 'leaf'
-  return 'middle'
+  let hasParent = false
+  let hasChild = false
+  for (const key in g.edges) {
+    const e = g.edges[key]
+    if (e.child === id) hasParent = true
+    if (e.parent === id) hasChild = true
+    if (hasParent && hasChild) return 'middle'
+  }
+  if (!hasParent) return 'root'
+  return hasChild ? 'middle' : 'leaf'
 }
 
 export function rolesOf(g: Graph): Record<Id, Role> {
   const withParent = new Set<Id>()
   const withChild = new Set<Id>()
-  for (const e of edgeList(g)) {
+  for (const key in g.edges) {
+    const e = g.edges[key]
     withParent.add(e.child)
     withChild.add(e.parent)
   }
   const out: Record<Id, Role> = {}
-  for (const id of Object.keys(g.nodes)) {
+  for (const id in g.nodes) {
     out[id] = !withParent.has(id) ? 'root' : withChild.has(id) ? 'middle' : 'leaf'
   }
   return out
@@ -232,42 +298,84 @@ export interface FocusSet {
 export function focusOf(g: Graph, from: { up: Id; down: Id; edge?: Id }, mode: FocusMode, levels: number): FocusSet {
   const parents = new Map<Id, GoalEdge[]>()
   const children = new Map<Id, GoalEdge[]>()
-  for (const e of edgeList(g)) {
+  for (const key in g.edges) {
+    const e = g.edges[key]
     if (!g.nodes[e.parent] || !g.nodes[e.child]) continue
-    ;(parents.get(e.child) ?? parents.set(e.child, []).get(e.child)!).push(e)
-    ;(children.get(e.parent) ?? children.set(e.parent, []).get(e.parent)!).push(e)
+    let pList = parents.get(e.child)
+    if (!pList) parents.set(e.child, (pList = []))
+    pList.push(e)
+    let cList = children.get(e.parent)
+    if (!cList) children.set(e.parent, (cList = []))
+    cList.push(e)
   }
   const limit = levels > 0 ? levels : Infinity
-  // A search by levels. It keeps the edges that it walks.
-  const walk = (starts: Id[], next: (id: Id) => [GoalEdge, Id][], steps: number) => {
+  const starts = from.up === from.down ? [from.up] : [from.up, from.down]
+  if (mode === 'near') {
     const nodes = new Set(starts)
-    const edges = new Set<Id>()
     let ring = starts
-    for (let step = 0; step < steps && ring.length > 0; step++) {
+    for (let step = 0; step < limit && ring.length > 0; step++) {
       const out: Id[] = []
-      for (const id of ring) {
-        for (const [edge, other] of next(id)) {
-          edges.add(edge.id)
-          if (!nodes.has(other)) nodes.add(other), out.push(other)
+      for (let i = 0; i < ring.length; i++) {
+        const id = ring[i]
+        const pList = parents.get(id)
+        if (pList) {
+          for (let j = 0; j < pList.length; j++) {
+            const other = pList[j].parent
+            if (!nodes.has(other)) {
+              nodes.add(other)
+              out.push(other)
+            }
+          }
+        }
+        const cList = children.get(id)
+        if (cList) {
+          for (let j = 0; j < cList.length; j++) {
+            const other = cList[j].child
+            if (!nodes.has(other)) {
+              nodes.add(other)
+              out.push(other)
+            }
+          }
         }
       }
       ring = out
     }
+    // Near is a neighbourhood: each edge between two goals in it stays clear.
+    const edges = new Set<Id>()
+    for (const key in g.edges) {
+      const e = g.edges[key]
+      if (nodes.has(e.parent) && nodes.has(e.child)) edges.add(e.id)
+    }
     return { nodes, edges }
   }
-  const upward = (id: Id): [GoalEdge, Id][] => (parents.get(id) ?? []).map((e) => [e, e.parent])
-  const downward = (id: Id): [GoalEdge, Id][] => (children.get(id) ?? []).map((e) => [e, e.child])
-  const starts = from.up === from.down ? [from.up] : [from.up, from.down]
-  if (mode === 'near') {
-    const found = walk(starts, (id) => [...upward(id), ...downward(id)], limit)
-    // Near is a neighbourhood: each edge between two goals in it stays clear.
-    const edges = new Set(edgeList(g).filter((e) => found.nodes.has(e.parent) && found.nodes.has(e.child)).map((e) => e.id))
-    return { nodes: found.nodes, edges }
+  // A search by levels. It keeps the edges that it walks.
+  const walkDir = (start: Id, adj: Map<Id, GoalEdge[]>, up: boolean, steps: number, nodes: Set<Id>, edges: Set<Id>) => {
+    const visited = new Set<Id>([start])
+    nodes.add(start)
+    let ring: Id[] = [start]
+    for (let step = 0; step < steps && ring.length > 0; step++) {
+      const out: Id[] = []
+      for (let i = 0; i < ring.length; i++) {
+        const list = adj.get(ring[i])
+        if (!list) continue
+        for (let j = 0; j < list.length; j++) {
+          const e = list[j]
+          const other = up ? e.parent : e.child
+          edges.add(e.id)
+          if (!visited.has(other)) {
+            visited.add(other)
+            nodes.add(other)
+            out.push(other)
+          }
+        }
+      }
+      ring = out
+    }
   }
-  const above = mode === 'down' ? { nodes: new Set([from.up]), edges: new Set<Id>() } : walk([from.up], upward, mode === 'path' ? Infinity : limit)
-  const below = mode === 'up' ? { nodes: new Set([from.down]), edges: new Set<Id>() } : walk([from.down], downward, limit)
-  const nodes = new Set([...above.nodes, ...below.nodes])
-  const edges = new Set([...above.edges, ...below.edges])
+  const nodes = new Set<Id>([from.up, from.down])
+  const edges = new Set<Id>()
+  if (mode !== 'down') walkDir(from.up, parents, true, mode === 'path' ? Infinity : limit, nodes, edges)
+  if (mode !== 'up') walkDir(from.down, children, false, limit, nodes, edges)
   if (from.edge) edges.add(from.edge)
   return { nodes, edges }
 }
@@ -278,17 +386,32 @@ export function focusOf(g: Graph, from: { up: Id; down: Id; edge?: Id }, mode: F
  */
 export function levelsOf(g: Graph): Record<Id, number> {
   const parents = new Map<Id, Id[]>()
-  for (const e of edgeList(g)) if (g.nodes[e.parent] && g.nodes[e.child]) (parents.get(e.child) ?? parents.set(e.child, []).get(e.child)!).push(e.parent)
+  for (const key in g.edges) {
+    const e = g.edges[key]
+    if (!g.nodes[e.parent] || !g.nodes[e.child]) continue
+    let list = parents.get(e.child)
+    if (!list) parents.set(e.child, (list = []))
+    list.push(e.parent)
+  }
   const out: Record<Id, number> = {}
-  const visit = (id: Id, path: Set<Id>): number => {
-    if (out[id]) return out[id]
+  const path = new Set<Id>()
+  const visit = (id: Id): number => {
+    const known = out[id]
+    if (known) return known
     // A cycle cannot be made in the editor. This guard keeps a damaged file from a loop.
     if (path.has(id)) return 1
     path.add(id)
-    const above = (parents.get(id) ?? []).map((p) => visit(p, path))
+    const pList = parents.get(id)
+    let maxParent = 0
+    if (pList) {
+      for (let i = 0; i < pList.length; i++) {
+        const lv = visit(pList[i])
+        if (lv > maxParent) maxParent = lv
+      }
+    }
     path.delete(id)
-    return (out[id] = above.length ? Math.max(...above) + 1 : 1)
+    return (out[id] = maxParent + 1)
   }
-  for (const id of Object.keys(g.nodes)) visit(id, new Set())
+  for (const id in g.nodes) visit(id)
   return out
 }

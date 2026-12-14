@@ -398,20 +398,30 @@ export const ART_ORDER = Object.keys(ART) as Art[]
 
 export const ART_NAMES: [Art, string][] = ART_ORDER.map((id) => [id, ART[id].name])
 
+const rolesCache = new Map<Art, { roles: Record<Role, ResolvedNodeStyle>; fruit: ResolvedNodeStyle }>()
+
 /** The colours of the labels of each role in an art option. */
 export function artRoles(art: Art): { roles: Record<Role, ResolvedNodeStyle>; fruit: ResolvedNodeStyle } {
+  const cached = rolesCache.get(art)
+  if (cached) return cached
   const a = ART[art]
-  if (a.roles && a.fruitStyle) return { roles: a.roles, fruit: a.fruitStyle }
-  // A goal is a knot in the wood: wood colour, with light text. An action is in a cluster of leaves.
-  const text = knotText(art)
-  return {
-    roles: {
-      root: { fill: knotFill(art, 1), stroke: a.woodDark, text },
-      middle: { fill: knotFill(art, 2), stroke: a.woodDark, text },
-      leaf: { fill: clumpFill(art), stroke: 'transparent', text: a.textLeaf },
-    },
-    fruit: { fill: clumpFill(art), stroke: 'transparent', text: a.doneText },
-  }
+  const out =
+    a.roles && a.fruitStyle
+      ? { roles: a.roles, fruit: a.fruitStyle }
+      : (() => {
+          // A goal is a knot in the wood: wood colour, with light text. An action is in a cluster of leaves.
+          const text = knotText(art)
+          return {
+            roles: {
+              root: { fill: knotFill(art, 1), stroke: a.woodDark, text },
+              middle: { fill: knotFill(art, 2), stroke: a.woodDark, text },
+              leaf: { fill: clumpFill(art), stroke: 'transparent', text: a.textLeaf },
+            },
+            fruit: { fill: clumpFill(art), stroke: 'transparent', text: a.doneText },
+          }
+        })()
+  rolesCache.set(art, out)
+  return out
 }
 
 // ---------------------------------------------------------------------------
@@ -471,11 +481,18 @@ function mix(a: string, b: string, t: number, ground: string): string {
 export const LIGHTEST_LEVEL = 4
 
 const knotCache = new Map<string, string>()
+const knotTextCache = new Map<Art, string>()
+const clumpCache = new Map<Art, string>()
+const stageCache = new Map<Art, { vars: Record<string, string>; data: Record<string, string> }>()
 
 /** The text on a knot of wood. */
 export function knotText(art: Art): string {
+  const cached = knotTextCache.get(art)
+  if (cached) return cached
   const a = ART[art]
-  return a.roles ? a.roles.middle.text : mix(a.label, a.label, 0, a.ground)
+  const out = a.roles ? a.roles.middle.text : mix(a.label, a.label, 0, a.ground)
+  knotTextCache.set(art, out)
+  return out
 }
 
 /**
@@ -507,15 +524,26 @@ export function knotFill(art: Art, level: number): string {
 
 /** The pale colour inside the leaves round an action: the paper, with a little of the leaf colour. */
 export function clumpFill(art: Art): string {
+  const cached = clumpCache.get(art)
+  if (cached) return cached
   const a = ART[art]
-  if (a.roles) return a.roles.leaf.fill
-  const paper = mix(a.labelLeaf, a.labelLeaf, 0, a.ground)
-  const leaf = a.leaves?.[0] ?? a.shoot
-  for (const t of [0.2, 0.15, 0.1, 0.05, 0]) {
-    const fill = mix(paper, leaf, t, a.ground)
-    if (contrastOn(a.textLeaf, fill, a.ground) >= 4.6 && contrastOn(a.doneText, fill, a.ground) >= 4.6) return fill
+  let out: string
+  if (a.roles) {
+    out = a.roles.leaf.fill
+  } else {
+    const paper = mix(a.labelLeaf, a.labelLeaf, 0, a.ground)
+    const leaf = a.leaves?.[0] ?? a.shoot
+    out = paper
+    for (const t of [0.2, 0.15, 0.1, 0.05, 0]) {
+      const fill = mix(paper, leaf, t, a.ground)
+      if (contrastOn(a.textLeaf, fill, a.ground) >= 4.6 && contrastOn(a.doneText, fill, a.ground) >= 4.6) {
+        out = fill
+        break
+      }
+    }
   }
-  return paper
+  clumpCache.set(art, out)
+  return out
 }
 
 /** The colours at the two ends of a branch: dark at a root, lighter at a leaf. */
@@ -528,6 +556,8 @@ export function branchTones(parent: Role, child: Role, art: Art = 'classic'): [s
 
 /** The CSS variables and data attributes that the style sheet reads for an art option. */
 export function artStage(art: Art): { vars: Record<string, string>; data: Record<string, string> } {
+  const cached = stageCache.get(art)
+  if (cached) return cached
   const a = ART[art]
   const vars: Record<string, string> = {
     '--art-ground': a.ground,
@@ -564,5 +594,7 @@ export function artStage(art: Art): { vars: Record<string, string>; data: Record
   const data: Record<string, string> = { 'data-frame': a.frame, 'data-root': a.rootStyle, 'data-wood': a.woodFill }
   if (a.dark) data['data-dark'] = ''
   if (a.seal) data['data-seal'] = ''
-  return { vars, data }
+  const out = { vars, data }
+  stageCache.set(art, out)
+  return out
 }

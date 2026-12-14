@@ -182,12 +182,18 @@ const get = useStore.getState
 const set = useStore.setState
 
 let saveTimer: number | undefined
+let saveIdle: number | undefined
 let saveFailed = false
 
 /** Writes the tree to the storage of the browser now. During a layout animation, the final tree is written. */
 function save() {
+  if (typeof window === 'undefined') return
   window.clearTimeout(saveTimer)
   saveTimer = undefined
+  if (saveIdle !== undefined && typeof cancelIdleCallback === 'function') {
+    cancelIdleCallback(saveIdle)
+    saveIdle = undefined
+  }
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(moving?.to ?? get().doc))
     saveFailed = false
@@ -198,24 +204,50 @@ function save() {
   }
 }
 
-useStore.subscribe((state, previous) => {
-  if (state.doc === previous.doc) return
+function scheduleSave() {
+  if (typeof window === 'undefined') return
   window.clearTimeout(saveTimer)
-  saveTimer = window.setTimeout(save, 250)
+  if (saveIdle !== undefined && typeof cancelIdleCallback === 'function') {
+    cancelIdleCallback(saveIdle)
+    saveIdle = undefined
+  }
+  saveTimer = window.setTimeout(() => {
+    saveTimer = undefined
+    if (typeof requestIdleCallback === 'function') {
+      saveIdle = requestIdleCallback(
+        () => {
+          saveIdle = undefined
+          save()
+        },
+        { timeout: 800 },
+      )
+    } else {
+      save()
+    }
+  }, 250)
+}
+
+useStore.subscribe((state, previous) => {
+  if (state.doc === previous.doc || moving !== null) return
+  scheduleSave()
 })
 
 // A change that is not saved yet is saved when the page closes or goes to the background.
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => {
-    if (saveTimer !== undefined) save()
+    if (saveTimer !== undefined || saveIdle !== undefined) save()
   })
 }
 
 // --- Motion ------------------------------------------------------------------
 
+let reducedMotionQuery: MediaQueryList | undefined
+
 /** True if the user asked the system for less motion. Then each change shows immediately. */
 function calm(): boolean {
-  return typeof window === 'undefined' || !window.matchMedia || window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (typeof window === 'undefined' || !window.matchMedia) return true
+  if (!reducedMotionQuery) reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+  return reducedMotionQuery.matches
 }
 
 const easeOut = (t: number) => 1 - (1 - t) ** 3
@@ -238,12 +270,13 @@ export function settle() {
  */
 function glide(from: GoalDocument, to: GoalDocument, ms = 300) {
   if (calm()) return
-  const ids = Object.keys(to.nodes).filter((id) => {
+  const deltas: { id: Id; ax: number; ay: number; dx: number; dy: number; b: GoalNode }[] = []
+  for (const id in to.nodes) {
     const a = from.nodes[id]
     const b = to.nodes[id]
-    return a && (a.x !== b.x || a.y !== b.y)
-  })
-  if (ids.length === 0) return
+    if (a && (a.x !== b.x || a.y !== b.y)) deltas.push({ id, ax: a.x, ay: a.y, dx: b.x - a.x, dy: b.y - a.y, b })
+  }
+  if (deltas.length === 0) return
   const start = performance.now()
   const step = (now: number) => {
     const t = Math.min(1, (now - start) / ms)
@@ -254,10 +287,9 @@ function glide(from: GoalDocument, to: GoalDocument, ms = 300) {
     }
     const e = easeOut(t)
     const nodes = { ...to.nodes }
-    for (const id of ids) {
-      const a = from.nodes[id]
-      const b = to.nodes[id]
-      nodes[id] = { ...b, x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e }
+    for (let i = 0; i < deltas.length; i++) {
+      const d = deltas[i]
+      nodes[d.id] = { ...d.b, x: d.ax + d.dx * e, y: d.ay + d.dy * e }
     }
     set({ doc: { ...to, nodes } })
     moving = { frame: requestAnimationFrame(step), to }
@@ -294,6 +326,7 @@ function setView(to: View, smooth: boolean) {
 // --- History -----------------------------------------------------------------
 
 export function commit(change: (doc: GoalDocument) => GoalDocument) {
+  flushMeasures()
   settle()
   const { doc, past } = get()
   const next = change(doc)
@@ -311,6 +344,7 @@ function staleToast(): Toast | null {
 }
 
 export function beginGesture() {
+  flushMeasures()
   settle()
   if (!get().gestureBase) set({ gestureBase: get().doc, gestureDirty: false })
 }
@@ -374,16 +408,29 @@ function allItems(doc: GoalDocument): Item[] {
 
 /** Adds the other members of each group, unless you are inside that group. */
 export function withGroups(doc: GoalDocument, ids: Id[], entered: Id | null): Id[] {
-  const out = new Set(ids)
-  for (const id of ids) {
-    const groupId = itemOf(doc, id)?.groupId
+  let groupIds: Set<Id> | null = null
+  for (let i = 0; i < ids.length; i++) {
+    const groupId = itemOf(doc, ids[i])?.groupId
     if (!groupId || groupId === entered) continue
-    for (const item of allItems(doc)) if (item.groupId === groupId) out.add(item.id)
+    if (!groupIds) groupIds = new Set()
+    groupIds.add(groupId)
+  }
+  if (!groupIds) return ids
+  const out = new Set(ids)
+  for (const id in doc.nodes) {
+    const g = doc.nodes[id].groupId
+    if (g && groupIds.has(g)) out.add(id)
+  }
+  for (const id in doc.edges) {
+    const g = doc.edges[id].groupId
+    if (g && groupIds.has(g)) out.add(id)
   }
   return [...out]
 }
 
 export function select(ids: Id[]) {
+  const cur = get().selection
+  if (cur.length === ids.length && cur.every((id, i) => id === ids[i])) return
   set({ selection: ids })
 }
 
@@ -418,16 +465,23 @@ export function ungroup() {
 export function reorder(to: 'front' | 'back') {
   const { doc, selection } = get()
   if (selection.length === 0) return
-  const zs = allItems(doc).map((i) => i.z)
+  let maxZ = -Infinity
+  let minZ = Infinity
+  for (const id in doc.nodes) {
+    const z = doc.nodes[id].z
+    if (z > maxZ) maxZ = z
+    if (z < minZ) minZ = z
+  }
+  for (const id in doc.edges) {
+    const z = doc.edges[id].z
+    if (z > maxZ) maxZ = z
+    if (z < minZ) minZ = z
+  }
   const ordered = [...selection].sort((a, b) => (itemOf(doc, a)?.z ?? 0) - (itemOf(doc, b)?.z ?? 0))
-  const start = to === 'front' ? Math.max(...zs) + 1 : Math.min(...zs) - ordered.length
-  commit((d) => {
-    let next = d
-    ordered.forEach((id, i) => {
-      next = patchItems(next, [id], () => ({ z: start + i }))
-    })
-    return next
-  })
+  const start = to === 'front' ? maxZ + 1 : minZ - ordered.length
+  const zById = new Map<Id, number>()
+  for (let i = 0; i < ordered.length; i++) zById.set(ordered[i], start + i)
+  commit((d) => patchItems(d, ordered, (item) => ({ z: zById.get(item.id)! })))
 }
 
 // --- Document changes --------------------------------------------------------
@@ -455,11 +509,45 @@ export function patchEdge(doc: GoalDocument, id: Id, patch: Partial<GoalEdge>): 
   return doc.edges[id] ? { ...doc, edges: { ...doc.edges, [id]: { ...doc.edges[id], ...patch } } } : doc
 }
 
-/** The measured height of a node. This is not an undo step. */
+const pendingMeasures = new Map<Id, number>()
+let measureScheduled = false
+
+/** Applies all queued node height measurements in a single store update. */
+export function flushMeasures() {
+  measureScheduled = false
+  if (pendingMeasures.size === 0) return
+  const doc = get().doc
+  const up = doc.settings.direction === 'up'
+  let nodes = doc.nodes
+  for (const [id, h] of pendingMeasures) {
+    const node = nodes[id]
+    if (!node || Math.abs(node.h - h) < 0.5) continue
+    if (nodes === doc.nodes) nodes = { ...nodes }
+    nodes[id] = { ...node, ...grownTo(node, h, up) }
+  }
+  pendingMeasures.clear()
+  if (nodes !== doc.nodes) set({ doc: { ...doc, nodes } })
+}
+
+/** Applies a batch of measured node heights in one update. This is not an undo step. */
+export function measureNodes(updates: ReadonlyArray<[Id, number]>) {
+  if (updates.length === 0) return
+  for (let i = 0; i < updates.length; i++) {
+    const [id, h] = updates[i]
+    pendingMeasures.set(id, h)
+  }
+  flushMeasures()
+}
+
+/** The measured height of a node. Queued and applied in one batch. This is not an undo step. */
 export function measureNode(id: Id, h: number) {
   const node = get().doc.nodes[id]
   if (!node || Math.abs(node.h - h) < 0.5) return
-  set({ doc: patchNode(get().doc, id, grownTo(node, h, get().doc.settings.direction === 'up')) })
+  pendingMeasures.set(id, h)
+  if (!measureScheduled) {
+    measureScheduled = true
+    queueMicrotask(flushMeasures)
+  }
 }
 
 /**
@@ -529,11 +617,17 @@ export function rotateSelection() {
 }
 
 function topZ(doc: GoalDocument): number {
-  return Math.max(0, ...allItems(doc).map((i) => i.z)) + 1
+  let max = 0
+  for (const id in doc.nodes) if (doc.nodes[id].z > max) max = doc.nodes[id].z
+  for (const id in doc.edges) if (doc.edges[id].z > max) max = doc.edges[id].z
+  return max + 1
 }
 
 function bottomZ(doc: GoalDocument): number {
-  return Math.min(0, ...allItems(doc).map((i) => i.z)) - 1
+  let min = 0
+  for (const id in doc.nodes) if (doc.nodes[id].z < min) min = doc.nodes[id].z
+  for (const id in doc.edges) if (doc.edges[id].z < min) min = doc.edges[id].z
+  return min - 1
 }
 
 /** Moves a new box to the side until it is clear of the other nodes. `step` < 0 moves it to the left. */
